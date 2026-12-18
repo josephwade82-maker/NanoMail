@@ -5,8 +5,8 @@
 # Usage: ./scripts/smoke-test.sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 COMPOSE_FILE="$REPO_ROOT/docker-compose.yml"
 TEST_SCRIPT="$SCRIPT_DIR/integration-test.sh"
 
@@ -58,6 +58,14 @@ export FORGEJO_ADMIN_TOKEN=
 export FORGEJO_SYNC_INTERVAL=300
 export FORGEJO_SYNC_ENABLED=false
 export SESSION_SECRET=smoke-test-session-secret-not-for-production
+export CLOUDFLARE_API_TOKEN=
+export CLOUDFLARE_DNS_ENABLED=false
+export CLOUDFLARE_DNS_INTERVAL=300
+export CLOUDFLARE_ZONE_ID=
+export CLOUDFLARE_PUBLIC_IP=
+export CLOUDFLARE_PUBLIC_IPV6=
+export CLOUDFLARE_DMARC_POLICY=quarantine
+export CLOUDFLARE_TTL=300
 export RSPAMD_URL=http://127.0.0.1:11334
 export RSPAMD_BLACKLIST_URLS=
 export RSPAMD_WHITELIST_URLS=

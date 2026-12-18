@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { env } from '$env/dynamic/private';
+import { parseStaticLocals } from './forgejoMailboxMap.mjs';
 
 function trimSlash(url: string): string {
   return url.replace(/\/+$/, '');
@@ -51,6 +52,14 @@ export function mailVusersFile(): string {
   return (env.MAIL_VUSERS_FILE || '/etc/smtpd/vusers').trim();
 }
 
+export function forgejoMailboxMapFile(): string {
+  return (env.FORGEJO_MAILBOX_MAP || '/var/lib/mailserver/forgejo-mailboxes.json').trim();
+}
+
+export function staticMailboxLocals(): Set<string> {
+  return parseStaticLocals(env.MAIL_USERS || 'postmaster');
+}
+
 function isListedInVusers(local: string): boolean {
   try {
     const raw = readFileSync(mailVusersFile(), 'utf8');
@@ -74,11 +83,7 @@ function isListedInVusers(local: string): boolean {
 export function isConfiguredMailbox(local: string): boolean {
   if (!isValidLocalPart(local)) return false;
   if (isListedInVusers(local)) return true;
-  const raw = env.MAIL_USERS || 'postmaster';
-  for (const item of raw.split(',')) {
-    if (item.replace(/\s+/g, '').toLowerCase() === local) return true;
-  }
-  return false;
+  return staticMailboxLocals().has(local);
 }
 
 export function senderListsDir(): string {
@@ -98,17 +103,41 @@ export function smtpPort(): number {
   return Number.isInteger(port) && port > 0 ? port : 10025;
 }
 
-function parseSize(value: string): number {
-  const match = /^(\d+(?:\.\d+)?)\s*([kmgt]?)b?$/i.exec(value.trim());
-  if (!match) return 5 * 1024 ** 3;
+function parseSize(value: string, fallback = 5 * 1024 ** 3): number {
+  const match = /^(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?$/i.exec(value.trim());
+  if (!match) return fallback;
   const num = Number(match[1]);
   const unit = match[2].toLowerCase();
   const power = { '': 0, k: 1, m: 2, g: 3, t: 4 }[unit] ?? 3;
-  return Math.floor(num * 1024 ** power);
+  const bytes = Math.floor(num * 1024 ** power);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : fallback;
+}
+
+function positiveInt(value: string, fallback: number): number {
+  const normalized = value.trim();
+  if (!/^\d+$/.test(normalized)) return fallback;
+  const parsed = Number(normalized);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 export function storageTotalBytes(): number {
   return parseSize(env.MAIL_STORAGE_SIZE || '5G');
+}
+
+export function maxMessageBytes(): number {
+  return parseSize(env.WEBMAIL_MAX_MESSAGE_SIZE || '', 25 * 1024 * 1024);
+}
+
+export function maxAttachmentBytes(): number {
+  return parseSize(env.WEBMAIL_MAX_ATTACHMENT_SIZE || '', 10 * 1024 * 1024);
+}
+
+export function maxMimeParts(): number {
+  return positiveInt(env.WEBMAIL_MAX_PARTS || '', 200);
+}
+
+export function mailConcurrency(): number {
+  return positiveInt(env.WEBMAIL_MAX_CONCURRENCY || '', 4);
 }
 
 export function storageLowSpacePercent(): number {

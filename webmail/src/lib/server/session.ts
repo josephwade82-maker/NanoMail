@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { origin, sessionSecret } from './config';
+import { normalizeForgejoUserId } from './forgejoMailboxMap.mjs';
 import type { SessionUser } from '$lib/types';
 
 export const SESSION_COOKIE = 'nanomail_session';
@@ -38,9 +39,13 @@ export function verifySessionToken(token: string): SessionUser | null {
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
-    if (!payload?.user || typeof payload.exp !== 'number') return null;
+    if (!payload?.user || typeof payload.user !== 'object' || typeof payload.exp !== 'number') {
+      return null;
+    }
     if (payload.exp * 1000 < Date.now()) return null;
-    return payload.user;
+    const forgejoUserId = normalizeForgejoUserId(payload.user.forgejoUserId);
+    if (!forgejoUserId) return null;
+    return { ...payload.user, forgejoUserId };
   } catch {
     return null;
   }

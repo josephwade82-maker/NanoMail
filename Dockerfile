@@ -40,12 +40,15 @@ COPY docker/smtpd.conf /etc/smtpd/smtpd.conf.template
 COPY docker/rspamd/local.d/ /etc/rspamd/local.d/
 COPY docker/rspamd-update.sh /usr/local/bin/rspamd-update.sh
 COPY docker/tls-acme.sh /usr/local/bin/tls-acme.sh
+# forgejo-sync imports this shared mapping module with a relative path.
+COPY webmail/src/lib/server/forgejoMailboxMap.mjs /usr/local/webmail/src/lib/server/forgejoMailboxMap.mjs
 COPY docker/forgejo-sync.mjs /usr/local/bin/forgejo-sync.mjs
+COPY docker/cloudflare-dns.mjs /usr/local/bin/cloudflare-dns.mjs
 COPY docker/migrate-sender-lists.mjs /usr/local/bin/migrate-sender-lists.mjs
 COPY docker/storage-watch.sh /usr/local/bin/storage-watch.sh
 COPY docker/assert-webmail-isolation.sh /usr/local/bin/assert-webmail-isolation.sh
 COPY scripts/backup-restore.sh /usr/local/bin/backup-restore.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/rspamd-update.sh /usr/local/bin/tls-acme.sh /usr/local/bin/forgejo-sync.mjs /usr/local/bin/migrate-sender-lists.mjs /usr/local/bin/storage-watch.sh /usr/local/bin/assert-webmail-isolation.sh /usr/local/bin/backup-restore.sh \
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/rspamd-update.sh /usr/local/bin/tls-acme.sh /usr/local/bin/forgejo-sync.mjs /usr/local/bin/cloudflare-dns.mjs /usr/local/bin/migrate-sender-lists.mjs /usr/local/bin/storage-watch.sh /usr/local/bin/assert-webmail-isolation.sh /usr/local/bin/backup-restore.sh \
  && chmod -R a+rX /etc/rspamd/local.d
 
 EXPOSE 25 80 465 587 3000

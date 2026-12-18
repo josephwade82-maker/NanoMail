@@ -7,7 +7,7 @@ umask 022
 log() { printf '[entrypoint] %s\n' "$*"; }
 
 MAIL_DOMAIN="${MAIL_DOMAIN:-example.com}"
-MAIL_DOMAIN=$(printf '%s' "$MAIL_DOMAIN" | tr 'A-Z' 'a-z')
+MAIL_DOMAIN=$(printf '%s' "$MAIL_DOMAIN" | tr '[:upper:]' '[:lower:]')
 MAIL_HOSTNAME="${MAIL_HOSTNAME:-mail.$MAIL_DOMAIN}"
 case "$MAIL_DOMAIN" in
   ''|*[!a-z0-9.-]*|.*|*.)
@@ -115,7 +115,7 @@ printf '%s\n' "$MAIL_DOMAIN" > /etc/smtpd/vdomains
 oldIFS=$IFS
 IFS=,
 for raw_user in $MAIL_USERS; do
-  user=$(printf '%s' "$raw_user" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+  user=$(printf '%s' "$raw_user" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
   [ -n "$user" ] || continue
   case "$user" in
     [a-z0-9]*) ;;

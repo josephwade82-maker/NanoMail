@@ -6,7 +6,7 @@ services:
   mailserver:
     image: ${NANOMAIL_IMAGE:-nanomail:local}
     container_name: ${NANOMAIL_CONTAINER_NAME:-nanomail}
-    hostname: ${MAIL_HOSTNAME:-mail.example.com}
+    hostname: ${MAIL_HOSTNAME:-mail.nano-cloud.cc}
     restart: unless-stopped
     # The entrypoint needs CAP_SYS_ADMIN to loop-mount the 5 GB ext4 mail image.
     # It drops CAP_SYS_ADMIN and CAP_MKNOD before it starts supervisord.
@@ -28,8 +28,8 @@ services:
       - "${NANOMAIL_PUBLISH_SUBMISSION:-587:587}" # SMTP submission with STARTTLS (authenticated)
       - "${NANOMAIL_PUBLISH_WEBMAIL:-3000:3000}"  # Svelte webmail UI
     environment:
-      MAIL_DOMAIN: ${MAIL_DOMAIN:-example.com}
-      MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.example.com}
+      MAIL_DOMAIN: ${MAIL_DOMAIN:-nano-cloud.cc}
+      MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.nano-cloud.cc}
       MAIL_USERS: ${MAIL_USERS:-postmaster}
       SMTP_AUTH_USERS: ${SMTP_AUTH_USERS:-}
       MAIL_STORAGE_SIZE: ${MAIL_STORAGE_SIZE:-5G}
@@ -37,13 +37,18 @@ services:
       MAIL_LOW_SPACE_PERCENT: ${MAIL_LOW_SPACE_PERCENT:-10}
       # Seconds between low-space checks (default 300 = 5 minutes).
       MAIL_SPACE_CHECK_INTERVAL: ${MAIL_SPACE_CHECK_INTERVAL:-300}
+      # Webmail memory-safety limits.
+      WEBMAIL_MAX_MESSAGE_SIZE: ${WEBMAIL_MAX_MESSAGE_SIZE:-25M}
+      WEBMAIL_MAX_ATTACHMENT_SIZE: ${WEBMAIL_MAX_ATTACHMENT_SIZE:-10M}
+      WEBMAIL_MAX_PARTS: ${WEBMAIL_MAX_PARTS:-200}
+      WEBMAIL_MAX_CONCURRENCY: ${WEBMAIL_MAX_CONCURRENCY:-4}
       # Automatic TLS certificate issuance and renewal (ACME HTTP-01), enabled
       # by default. Existing or mounted certs in /etc/smtpd/tls take precedence.
       ACME_ENABLED: ${ACME_ENABLED:-true}
       ACME_EMAIL: ${ACME_EMAIL:-}
       ACME_SERVER: ${ACME_SERVER:-letsencrypt}
       ACME_CHECK_INTERVAL: ${ACME_CHECK_INTERVAL:-43200}
-      ORIGIN: ${ORIGIN:-http://localhost:3000}
+      ORIGIN: ${ORIGIN:-http://mail.nano-cloud.cc:3000}
       FORGEJO_URL: ${FORGEJO_URL:-}
       FORGEJO_CLIENT_ID: ${FORGEJO_CLIENT_ID:-}
       FORGEJO_CLIENT_SECRET: ${FORGEJO_CLIENT_SECRET:-}
@@ -52,6 +57,15 @@ services:
       FORGEJO_SYNC_INTERVAL: ${FORGEJO_SYNC_INTERVAL:-300}
       FORGEJO_SYNC_ENABLED: ${FORGEJO_SYNC_ENABLED:-}
       SESSION_SECRET: ${SESSION_SECRET:-}
+      # Optional Cloudflare DNS automation for nano-cloud.cc.
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_DNS_ENABLED: ${CLOUDFLARE_DNS_ENABLED:-}
+      CLOUDFLARE_DNS_INTERVAL: ${CLOUDFLARE_DNS_INTERVAL:-300}
+      CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
+      CLOUDFLARE_PUBLIC_IP: ${CLOUDFLARE_PUBLIC_IP:-}
+      CLOUDFLARE_PUBLIC_IPV6: ${CLOUDFLARE_PUBLIC_IPV6:-}
+      CLOUDFLARE_DMARC_POLICY: ${CLOUDFLARE_DMARC_POLICY:-quarantine}
+      CLOUDFLARE_TTL: ${CLOUDFLARE_TTL:-300}
       RSPAMD_URL: ${RSPAMD_URL:-http://127.0.0.1:11334}
       # RSPAMD automatic list updates (comma-separated http(s) URLs)
       RSPAMD_BLACKLIST_URLS: ${RSPAMD_BLACKLIST_URLS:-}

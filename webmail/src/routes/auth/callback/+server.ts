@@ -1,7 +1,13 @@
 import { redirect } from '@sveltejs/kit';
 import { isConfiguredMailbox, mailDomain } from '$lib/server/config';
+import { normalizeForgejoUserId } from '$lib/server/forgejoMailboxMap.mjs';
 import { mailboxExists } from '$lib/server/mail';
-import { deriveLocalPart, exchangeCode, fetchForgejoUser } from '$lib/server/oauth';
+import {
+  exchangeCode,
+  fetchForgejoUser,
+  lookupMailboxForUser,
+  type ForgejoUser
+} from '$lib/server/oauth';
 import {
   SESSION_COOKIE,
   createSessionToken,
@@ -25,24 +31,34 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
     redirect(303, '/login?error=state');
   }
 
-  let user: SessionUser | null = null;
+  let forgejoUser: ForgejoUser | null = null;
   try {
     const accessToken = await exchangeCode(code, verifier);
-    const forgejoUser = await fetchForgejoUser(accessToken);
-    const local = deriveLocalPart(forgejoUser);
-    user = {
-      login: forgejoUser.login,
-      name: forgejoUser.full_name || forgejoUser.login,
-      email: forgejoUser.email || '',
-      local,
-      address: `${local}@${mailDomain()}`,
-      avatar: forgejoUser.avatar_url || ''
-    };
+    forgejoUser = await fetchForgejoUser(accessToken);
   } catch (err) {
     console.error('[auth] Forgejo OAuth callback failed:', err);
   }
 
-  if (!user) redirect(303, '/login?error=oauth_failed');
+  if (!forgejoUser) redirect(303, '/login?error=oauth_failed');
+
+  const forgejoUserId = normalizeForgejoUserId(forgejoUser.id);
+  let local: string | null = null;
+  try {
+    local = await lookupMailboxForUser(forgejoUser);
+  } catch (err) {
+    console.error('[auth] Could not read the Forgejo mailbox map:', err);
+  }
+  if (!local || !forgejoUserId) redirect(303, '/login?error=no_mailbox');
+
+  const user: SessionUser = {
+    forgejoUserId,
+    login: forgejoUser.login,
+    name: forgejoUser.full_name || forgejoUser.login,
+    email: forgejoUser.email || '',
+    local,
+    address: `${local}@${mailDomain()}`,
+    avatar: forgejoUser.avatar_url || ''
+  };
   if (!isConfiguredMailbox(user.local) || !(await mailboxExists(user.local))) {
     redirect(303, '/login?error=no_mailbox');
   }

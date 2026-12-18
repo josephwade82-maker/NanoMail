@@ -1,4 +1,5 @@
 export interface SessionUser {
+  forgejoUserId: string;
   login: string;
   name: string;
   email: string;

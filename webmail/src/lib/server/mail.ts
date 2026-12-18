@@ -2,7 +2,17 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { isValidLocalPart, maildirRoot, storageLowSpacePercent, storageTotalBytes } from './config';
+import {
+  isValidLocalPart,
+  mailConcurrency,
+  maildirRoot,
+  maxAttachmentBytes,
+  maxMessageBytes,
+  maxMimeParts,
+  storageLowSpacePercent,
+  storageTotalBytes
+} from './config';
+import { sanitizeHtml } from '$lib/sanitizeHtml.mjs';
 import type {
   MailAttachment,
   MailFolder,
@@ -11,7 +21,11 @@ import type {
   StorageInfo
 } from '$lib/types';
 
+export { sanitizeHtml };
+
 const HOSTNAME = os.hostname().replace(/[^A-Za-z0-9.-]/g, '') || 'nanomail';
+const EMPTY_BUFFER = Buffer.alloc(0);
+const MEDIA_TYPE_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
 
 interface RawHeader {
   name: string;
@@ -27,6 +41,57 @@ export interface ParsedMail {
   text: string;
   html: string;
   attachments: ParsedAttachment[];
+}
+
+export type MailLimitCode = 'message_too_large' | 'too_many_parts' | 'attachment_too_large';
+
+export class MailLimitError extends Error {
+  readonly code: MailLimitCode;
+
+  constructor(code: MailLimitCode, message: string) {
+    super(message);
+    this.name = 'MailLimitError';
+    this.code = code;
+  }
+}
+
+// Bound the number of messages and attachments read or parsed at the same time.
+let activeMailReads = 0;
+const mailReadWaiters: (() => void)[] = [];
+
+function drainMailReadWaiters(): void {
+  const limit = mailConcurrency();
+  while (activeMailReads < limit && mailReadWaiters.length > 0) {
+    const wake = mailReadWaiters.shift();
+    if (!wake) break;
+    activeMailReads += 1;
+    wake();
+  }
+}
+
+async function withMailReadSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeMailReads < mailConcurrency()) {
+    activeMailReads += 1;
+  } else {
+    await new Promise<void>((resolve) => mailReadWaiters.push(resolve));
+  }
+  try {
+    return await fn();
+  } finally {
+    activeMailReads -= 1;
+    drainMailReadWaiters();
+  }
+}
+
+function messageTooLarge(limit: number): MailLimitError {
+  return new MailLimitError('message_too_large', `Message is larger than the ${limit} byte limit`);
+}
+
+function attachmentTooLarge(limit: number): MailLimitError {
+  return new MailLimitError(
+    'attachment_too_large',
+    `Attachment is larger than the ${limit} byte limit`
+  );
 }
 
 function boxDir(local: string, folder: MailFolder): string {
@@ -78,20 +143,27 @@ function getHeader(headers: RawHeader[], name: string): string {
 }
 
 function parseHeaderBlock(block: string): RawHeader[] {
-  const lines = block.replace(/\r\n/g, '\n').split('\n');
   const out: RawHeader[] = [];
-  for (const line of lines) {
+  let start = 0;
+  while (start <= block.length) {
+    let end = block.indexOf('\n', start);
+    if (end === -1) end = block.length;
+    let contentEnd = end;
+    if (contentEnd > start && block.charCodeAt(contentEnd - 1) === 13) contentEnd -= 1;
+    const line = block.slice(start, contentEnd);
     if (/^[ \t]/.test(line) && out.length > 0) {
       out[out.length - 1].value += ' ' + line.trim();
-      continue;
+    } else {
+      const colon = line.indexOf(':');
+      if (colon > 0) {
+        out.push({
+          name: line.slice(0, colon).trim().toLowerCase(),
+          value: line.slice(colon + 1).trim()
+        });
+      }
     }
-    const colon = line.indexOf(':');
-    if (colon > 0) {
-      out.push({
-        name: line.slice(0, colon).trim().toLowerCase(),
-        value: line.slice(colon + 1).trim()
-      });
-    }
+    if (end === block.length) break;
+    start = end + 1;
   }
   return out;
 }
@@ -131,30 +203,103 @@ function parseParams(headerValue: string): Map<string, string> {
   return params;
 }
 
-function qpToBuffer(input: string): Buffer {
+function safeContentType(type: string): string {
+  return MEDIA_TYPE_RE.test(type) ? type : 'application/octet-stream';
+}
+
+function isHexDigit(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102)
+  );
+}
+
+function hexValue(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  return code - 87;
+}
+
+function transferLength(body: string, encoding: string): number {
+  const enc = encoding.trim().toLowerCase();
+  if (enc === 'base64') {
+    let chars = 0;
+    for (let i = 0; i < body.length; i += 1) {
+      const code = body.charCodeAt(i);
+      if (code === 61) break;
+      if (
+        (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) ||
+        (code >= 48 && code <= 57) ||
+        code === 43 ||
+        code === 47
+      ) {
+        chars += 1;
+      }
+    }
+    return Math.floor((chars * 3) / 4);
+  }
+  if (enc === 'quoted-printable') {
+    let bytes = 0;
+    for (let i = 0; i < body.length; i += 1) {
+      const code = body.charCodeAt(i);
+      if (code === 61) {
+        const next = body.charCodeAt(i + 1);
+        if (next === 13 && body.charCodeAt(i + 2) === 10) {
+          i += 2;
+          continue;
+        }
+        if (next === 10) {
+          i += 1;
+          continue;
+        }
+        if (isHexDigit(next) && isHexDigit(body.charCodeAt(i + 2))) {
+          bytes += 1;
+          i += 2;
+          continue;
+        }
+      }
+      bytes += 1;
+    }
+    return bytes;
+  }
+  return body.length;
+}
+
+function qpToBuffer(
+  input: string,
+  limit?: { maxBytes: number; tooLarge: () => MailLimitError }
+): Buffer {
+  const expected = transferLength(input, 'quoted-printable');
+  if (limit && expected > limit.maxBytes) throw limit.tooLarge();
   const bytes = Buffer.from(input, 'latin1');
-  const out: number[] = [];
-  for (let i = 0; i < bytes.length; i++) {
+  const out = Buffer.allocUnsafe(expected);
+  let offset = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
     const b = bytes[i];
     if (b === 61) {
-      if (bytes[i + 1] === 13 && bytes[i + 2] === 10) {
+      const next = bytes[i + 1] ?? 0;
+      const after = bytes[i + 2] ?? 0;
+      if (next === 13 && after === 10) {
         i += 2;
         continue;
       }
-      if (bytes[i + 1] === 10) {
+      if (next === 10) {
         i += 1;
         continue;
       }
-      const hex = String.fromCharCode(bytes[i + 1] ?? 0, bytes[i + 2] ?? 0);
-      if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
-        out.push(parseInt(hex, 16));
+      if (isHexDigit(next) && isHexDigit(after)) {
+        out[offset] = hexValue(next) * 16 + hexValue(after);
+        offset += 1;
         i += 2;
         continue;
       }
     }
-    out.push(b);
+    out[offset] = b;
+    offset += 1;
   }
-  return Buffer.from(out);
+  return offset === expected ? out : out.subarray(0, offset);
 }
 
 function normalizeCharset(charset: string): string {
@@ -205,40 +350,117 @@ function decodeWords(input: string): string {
   return out;
 }
 
-function decodeTransfer(body: string, encoding: string): Buffer {
+function decodeTransfer(
+  body: string,
+  encoding: string,
+  maxBytes: number,
+  tooLarge: () => MailLimitError
+): Buffer {
   const enc = encoding.trim().toLowerCase();
   if (enc === 'base64') {
-    return Buffer.from(body.replace(/[^A-Za-z0-9+/=]/g, ''), 'base64');
+    if (transferLength(body, enc) > maxBytes) throw tooLarge();
+    const clean = body.replace(/[^A-Za-z0-9+/=]/g, '');
+    const data = Buffer.from(clean, 'base64');
+    if (data.length > maxBytes) throw tooLarge();
+    return data;
   }
-  if (enc === 'quoted-printable') return qpToBuffer(body);
+  if (enc === 'quoted-printable') return qpToBuffer(body, { maxBytes, tooLarge });
+  if (body.length > maxBytes) throw tooLarge();
   return Buffer.from(body, 'latin1');
 }
 
-function splitMultipart(body: string, boundary: string): string[] {
-  const delim = '--' + boundary;
-  const parts: string[] = [];
-  let current: string[] | null = null;
-  for (const line of body.split(/\r?\n/)) {
-    if (line.startsWith(delim)) {
-      if (line.startsWith(delim + '--')) {
-        if (current) parts.push(current.join('\r\n'));
-        break;
-      }
-      if (current) parts.push(current.join('\r\n'));
-      current = [];
-    } else if (current) {
-      current.push(line);
+function normalizeNewlines(text: string): string {
+  if (!text.includes('\n')) return text;
+  let last = 0;
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10 && (i === 0 || text.charCodeAt(i - 1) !== 13)) {
+      out += text.slice(last, i) + '\r\n';
+      last = i + 1;
     }
   }
-  return parts;
+  return last === 0 ? text : out + text.slice(last);
 }
 
-function parseEntity(raw: string, acc: ParsedMail, depth: number, includeAttachments: boolean): void {
+type BoundaryKind = 'part' | 'close' | null;
+
+function boundaryKindAt(line: string, delimiter: string): BoundaryKind {
+  if (!line.startsWith(delimiter)) return null;
+  const rest = line.slice(delimiter.length);
+  if (rest.startsWith('--')) {
+    return /^[ \t]*$/.test(rest.slice(2)) ? 'close' : null;
+  }
+  return /^[ \t]*$/.test(rest) ? 'part' : null;
+}
+
+function* splitMultipart(body: string, boundary: string): Generator<string> {
+  const delimiter = '--' + boundary;
+  let lineStart = 0;
+  let partStart = -1;
+  let partEnd = -1;
+  while (lineStart <= body.length) {
+    const lineEnd = body.indexOf('\n', lineStart);
+    const nextStart = lineEnd === -1 ? body.length + 1 : lineEnd + 1;
+    let contentEnd = lineEnd === -1 ? body.length : lineEnd;
+    if (contentEnd > lineStart && body.charCodeAt(contentEnd - 1) === 13) contentEnd -= 1;
+    const kind = boundaryKindAt(body.slice(lineStart, contentEnd), delimiter);
+    if (kind) {
+      if (partStart !== -1) yield normalizeNewlines(body.slice(partStart, partEnd));
+      if (kind === 'close') return;
+      partStart = nextStart;
+      partEnd = nextStart;
+    } else if (partStart !== -1) {
+      partEnd = contentEnd;
+    }
+    if (lineEnd === -1) break;
+    lineStart = nextStart;
+  }
+  if (partStart !== -1) yield normalizeNewlines(body.slice(partStart, partEnd));
+}
+
+type ParseMode = 'summary' | 'metadata' | 'attachment';
+
+interface ParseState {
+  mode: ParseMode;
+  attachmentIndex: number;
+  maxParts: number;
+  maxAttachmentBytes: number;
+  maxMessageBytes: number;
+  parts: number;
+}
+
+function addAttachment(
+  filename: string,
+  contentType: string,
+  body: string,
+  cte: string,
+  acc: ParsedMail,
+  state: ParseState
+): void {
+  const index = acc.attachments.length;
+  if (state.mode === 'attachment' && state.attachmentIndex === index) {
+    const data = decodeTransfer(body, cte, state.maxAttachmentBytes, () =>
+      attachmentTooLarge(state.maxAttachmentBytes)
+    );
+    acc.attachments.push({ filename, contentType, size: data.length, index, data });
+    return;
+  }
+  acc.attachments.push({
+    filename,
+    contentType,
+    size: transferLength(body, cte),
+    index,
+    data: EMPTY_BUFFER
+  });
+}
+
+function parseEntity(raw: string, acc: ParsedMail, depth: number, state: ParseState): void {
   const { headers, body } = splitHeaders(raw);
   if (depth === 0) acc.headers = headers;
 
   const contentType = getHeader(headers, 'content-type') || 'text/plain; charset=utf-8';
-  const type = contentType.split(';')[0].trim().toLowerCase() || 'text/plain';
+  const rawType = contentType.split(';')[0].trim().toLowerCase();
+  const type = rawType ? safeContentType(rawType) : 'text/plain';
   const params = parseParams(contentType);
   const disposition = getHeader(headers, 'content-disposition') || '';
   const dispType = disposition.split(';')[0].trim().toLowerCase();
@@ -247,44 +469,74 @@ function parseEntity(raw: string, acc: ParsedMail, depth: number, includeAttachm
   const filename = decodeWords(dispParams.get('filename') || params.get('name') || '');
 
   if (type.startsWith('multipart/') && params.get('boundary') && depth < 8) {
-    const parts = splitMultipart(body, params.get('boundary') as string);
-    for (const part of parts) parseEntity(part, acc, depth + 1, includeAttachments);
+    for (const part of splitMultipart(body, params.get('boundary') as string)) {
+      state.parts += 1;
+      if (state.parts > state.maxParts) {
+        throw new MailLimitError(
+          'too_many_parts',
+          `Message has more than ${state.maxParts} MIME parts`
+        );
+      }
+      parseEntity(part, acc, depth + 1, state);
+    }
     return;
   }
 
   if (dispType === 'attachment' || filename) {
-    if (!includeAttachments) return;
-    const data = decodeTransfer(body, cte);
-    acc.attachments.push({
-      filename: filename || `attachment-${acc.attachments.length + 1}`,
-      contentType: type,
-      size: data.length,
-      index: acc.attachments.length,
-      data
-    });
+    if (state.mode === 'summary') return;
+    addAttachment(
+      filename || `attachment-${acc.attachments.length + 1}`,
+      type,
+      body,
+      cte,
+      acc,
+      state
+    );
     return;
   }
 
   if (type === 'text/plain' && !acc.text) {
-    acc.text = decodeCharset(decodeTransfer(body, cte), params.get('charset') || 'utf-8');
+    if (state.mode === 'attachment') return;
+    acc.text = decodeCharset(
+      decodeTransfer(body, cte, state.maxMessageBytes, () =>
+        messageTooLarge(state.maxMessageBytes)
+      ),
+      params.get('charset') || 'utf-8'
+    );
   } else if (type === 'text/html' && !acc.html) {
-    acc.html = decodeCharset(decodeTransfer(body, cte), params.get('charset') || 'utf-8');
+    if (state.mode === 'attachment') return;
+    acc.html = decodeCharset(
+      decodeTransfer(body, cte, state.maxMessageBytes, () =>
+        messageTooLarge(state.maxMessageBytes)
+      ),
+      params.get('charset') || 'utf-8'
+    );
   } else if (!type.startsWith('text/') && !type.startsWith('multipart/')) {
-    if (!includeAttachments) return;
-    const data = decodeTransfer(body, cte);
-    acc.attachments.push({
-      filename: filename || `part-${acc.attachments.length + 1}`,
-      contentType: type,
-      size: data.length,
-      index: acc.attachments.length,
-      data
-    });
+    if (state.mode === 'summary') return;
+    addAttachment(
+      filename || `part-${acc.attachments.length + 1}`,
+      type,
+      body,
+      cte,
+      acc,
+      state
+    );
   }
 }
 
-function parseMail(raw: Buffer, includeAttachments = true): ParsedMail {
+function parseMail(raw: Buffer, mode: ParseMode, attachmentIndex = -1): ParsedMail {
+  const limit = maxMessageBytes();
+  if (raw.length > limit) throw messageTooLarge(limit);
   const acc: ParsedMail = { headers: [], text: '', html: '', attachments: [] };
-  parseEntity(raw.toString('latin1'), acc, 0, includeAttachments);
+  const state: ParseState = {
+    mode,
+    attachmentIndex,
+    maxParts: maxMimeParts(),
+    maxAttachmentBytes: maxAttachmentBytes(),
+    maxMessageBytes: limit,
+    parts: 0
+  };
+  parseEntity(raw.toString('latin1'), acc, 0, state);
   return acc;
 }
 
@@ -322,14 +574,6 @@ function stripHtml(html: string): string {
   );
 }
 
-export function sanitizeHtml(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(href|src)\s*=\s*("|')\s*(?:javascript|vbscript|data:text\/html):[^"']*\2/gi, '$1="#"');
-}
-
 function makeSnippet(parsed: ParsedMail): string {
   const source = parsed.text || (parsed.html ? stripHtml(parsed.html) : '');
   return source.replace(/\s+/g, ' ').trim().slice(0, 160);
@@ -361,12 +605,16 @@ function summarize(
 // Maildir access
 // ---------------------------------------------------------------------------
 
+function isMissingFileError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+}
+
 async function listFileNames(dir: string): Promise<string[]> {
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     return entries.filter((e) => e.isFile() && !e.name.startsWith('.')).map((e) => e.name);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    if (isMissingFileError(err)) return [];
     throw err;
   }
 }
@@ -409,6 +657,30 @@ async function markSeen(file: LocatedFile): Promise<void> {
   }
 }
 
+async function readMessageFile(filePath: string) {
+  const limit = maxMessageBytes();
+  const handle = await fs.open(filePath, 'r');
+  try {
+    const stat = await handle.stat();
+    if (stat.size > limit) throw messageTooLarge(limit);
+    const buffer = Buffer.allocUnsafe(stat.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset === buffer.length) {
+      const extra = Buffer.allocUnsafe(1);
+      const { bytesRead } = await handle.read(extra, 0, 1, offset);
+      if (bytesRead > 0) throw messageTooLarge(limit);
+    }
+    return { raw: offset === buffer.length ? buffer : buffer.subarray(0, offset), stat };
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function listMessages(local: string, folder: MailFolder): Promise<MailSummary[]> {
   const dir = boxDir(local, folder);
   const files: { name: string; inNew: boolean; filePath: string }[] = [];
@@ -419,24 +691,42 @@ export async function listMessages(local: string, folder: MailFolder): Promise<M
     files.push({ name, inNew: false, filePath: path.join(dir, 'cur', name) });
   }
 
-  const seenBases = new Set<string>();
+  const groups = new Map<string, typeof files>();
+  for (const file of files) {
+    const base = baseName(file.name);
+    const group = groups.get(base);
+    if (group) group.push(file);
+    else groups.set(base, [file]);
+  }
+  const entries = [...groups.entries()];
   const messages: MailSummary[] = [];
-
-  await Promise.all(
-    files.map(async (file) => {
-      const base = baseName(file.name);
-      if (seenBases.has(base)) return;
-      seenBases.add(base);
-      try {
-        const [raw, stat] = await Promise.all([fs.readFile(file.filePath), fs.stat(file.filePath)]);
-        const parsed = parseMail(raw, false);
-        const unread = file.inNew || !flagsOf(file.name).includes('S');
-        messages.push(summarize(base, raw.length, parsed, unread, stat.mtimeMs));
-      } catch {
-        // Skip files that disappear or cannot be read.
+  let next = 0;
+  const workerCount = Math.min(entries.length, mailConcurrency());
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = next;
+      next += 1;
+      if (index >= entries.length) return;
+      const entry = entries[index];
+      if (!entry) return;
+      const [base, copies] = entry;
+      for (const file of copies) {
+        try {
+          const summary = await withMailReadSlot(async () => {
+            const { raw, stat } = await readMessageFile(file.filePath);
+            const parsed = parseMail(raw, 'summary');
+            const unread = file.inNew || !flagsOf(file.name).includes('S');
+            return summarize(base, raw.length, parsed, unread, stat.mtimeMs);
+          });
+          messages.push(summary);
+          break;
+        } catch {
+          // Try another copy with the same base name.
+        }
       }
-    })
-  );
+    }
+  });
+  await Promise.all(workers);
 
   messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
   return messages.slice(0, 300);
@@ -449,8 +739,16 @@ export async function getMessage(
 ): Promise<MailMessage | null> {
   const file = await locate(local, folder, id);
   if (!file) return null;
-  const [raw, stat] = await Promise.all([fs.readFile(file.filePath), fs.stat(file.filePath)]);
-  const parsed = parseMail(raw);
+  const loaded = await withMailReadSlot(async () => {
+    const { raw, stat } = await readMessageFile(file.filePath);
+    const parsed = parseMail(raw, 'metadata');
+    return { raw, stat, parsed };
+  }).catch((err) => {
+    if (isMissingFileError(err)) return null;
+    throw err;
+  });
+  if (!loaded) return null;
+  const { raw, stat, parsed } = loaded;
   await markSeen(file);
   const summary = summarize(id, raw.length, parsed, false, stat.mtimeMs);
   return {
@@ -533,9 +831,9 @@ export async function readMessageRaw(
   const file = await locate(local, folder, id);
   if (!file) return null;
   try {
-    return await fs.readFile(file.filePath);
+    return await withMailReadSlot(async () => (await readMessageFile(file.filePath)).raw);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if (isMissingFileError(err)) return null;
     throw err;
   }
 }
@@ -548,9 +846,16 @@ export async function getAttachment(
 ): Promise<ParsedAttachment | null> {
   const file = await locate(local, folder, id);
   if (!file) return null;
-  const raw = await fs.readFile(file.filePath);
-  const parsed = parseMail(raw);
-  return parsed.attachments.find((a) => a.index === index) ?? null;
+  try {
+    return await withMailReadSlot(async () => {
+      const { raw } = await readMessageFile(file.filePath);
+      const parsed = parseMail(raw, 'attachment', index);
+      return parsed.attachments.find((a) => a.index === index) ?? null;
+    });
+  } catch (err) {
+    if (isMissingFileError(err)) return null;
+    throw err;
+  }
 }
 
 export async function saveToSent(local: string, rawMessage: string): Promise<void> {

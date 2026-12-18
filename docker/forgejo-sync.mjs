@@ -7,12 +7,20 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import {
+  LOCAL_RE,
+  parseStaticLocals,
+  parseMailboxOwners,
+  serializeMailboxOwners,
+  planMailboxAssignments
+} from '../webmail/src/lib/server/forgejoMailboxMap.mjs';
 
 function envValue(name, fallback = '') {
   const value = process.env[name];
@@ -34,11 +42,12 @@ const MAILDIR_ROOT = (
   envValue('MAILDIR_ROOT') || `${envValue('MAIL_MOUNT') || '/var/mail'}/vmail`
 ).replace(/\/+$/, '');
 const VUSERS_FILE = envValue('MAIL_VUSERS_FILE') || '/etc/smtpd/vusers';
+const MAILBOX_MAP_FILE =
+  envValue('FORGEJO_MAILBOX_MAP') || '/var/lib/mailserver/forgejo-mailboxes.json';
 const SUPERVISOR_CONF = envValue('SUPERVISOR_CONF') || '/etc/supervisord.conf';
 const SYNC_ENABLED = envValue('FORGEJO_SYNC_ENABLED').toLowerCase();
 const RUN_ONCE = process.argv.includes('--once');
 
-const LOCAL_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const FETCH_TIMEOUT_MS = 10_000;
 const PAGE_LIMIT = 50;
 const MAX_PAGES = 1000;
@@ -73,42 +82,82 @@ function syncIntervalMs() {
 
 function staticLocals() {
   const raw = process.env.MAIL_USERS || 'postmaster';
-  const locals = new Set();
+  const locals = parseStaticLocals(raw);
   for (const item of raw.split(',')) {
-    const local = item.replace(/\s+/g, '').toLowerCase();
-    if (!local) continue;
-    if (!LOCAL_RE.test(local)) {
-      log(`ignoring invalid MAIL_USERS entry: ${JSON.stringify(item.trim())}`);
-      continue;
+    const trimmed = item.trim();
+    const local = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (trimmed && !LOCAL_RE.test(local)) {
+      log(`ignoring invalid MAIL_USERS entry: ${JSON.stringify(trimmed)}`);
     }
-    locals.add(local);
   }
   return locals;
 }
 
-function isActiveUser(user) {
-  if (!user || typeof user !== 'object') return false;
-  if (user.active === false || user.is_active === false) return false;
-  if (user.prohibit_login === true) return false;
-  return true;
+function readOwners() {
+  let raw;
+  try {
+    raw = readFileSync(MAILBOX_MAP_FILE, 'utf8');
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ENOENT') return {};
+    throw new Error(
+      `could not read ${MAILBOX_MAP_FILE}: ${err instanceof Error ? err.message : err}`
+    );
+  }
+  try {
+    return parseMailboxOwners(raw);
+  } catch (err) {
+    throw new Error(`invalid ${MAILBOX_MAP_FILE}: ${err instanceof Error ? err.message : err}`);
+  }
 }
 
-function mapForgejoUser(user) {
-  if (!user || typeof user !== 'object') return { error: 'invalid user record' };
-  if (typeof user.login !== 'string' || !user.login.trim()) {
-    return { error: 'missing login' };
+function writeOwners(content) {
+  const dir = path.dirname(MAILBOX_MAP_FILE);
+  mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(MAILBOX_MAP_FILE)}.${process.pid}.tmp`);
+  try {
+    writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o644 });
+    chmodSync(tmp, 0o644);
+    renameSync(tmp, MAILBOX_MAP_FILE);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Nothing to remove.
+    }
+    throw err;
   }
-  const login = user.login.trim().toLowerCase();
-  const email = typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
-  let local = login;
-  if (email.includes('@')) {
-    const [prefix, host] = email.split('@');
-    if (host === MAIL_DOMAIN && prefix) local = prefix;
+}
+
+function listExistingLocals() {
+  const locals = new Set();
+  try {
+    for (const entry of readdirSync(MAILDIR_ROOT, { withFileTypes: true })) {
+      if (entry.isDirectory() && LOCAL_RE.test(entry.name)) locals.add(entry.name);
+    }
+  } catch (err) {
+    if (
+      !err ||
+      typeof err !== 'object' ||
+      (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')
+    ) {
+      throw new Error(
+        `could not list ${MAILDIR_ROOT}: ${err instanceof Error ? err.message : err}`
+      );
+    }
   }
-  if (!LOCAL_RE.test(local)) {
-    return { error: `invalid mailbox name ${JSON.stringify(local)}` };
+  try {
+    const raw = readFileSync(VUSERS_FILE, 'utf8');
+    for (const local of parseVusersContent(raw)) locals.add(local);
+  } catch (err) {
+    if (
+      !err ||
+      typeof err !== 'object' ||
+      (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')
+    ) {
+      throw new Error(`could not read ${VUSERS_FILE}: ${err instanceof Error ? err.message : err}`);
+    }
   }
-  return { local, login };
+  return locals;
 }
 
 async function fetchUsersPage(page) {
@@ -296,6 +345,10 @@ function writeVusers(content) {
 }
 
 function reloadOpenSmtpd() {
+  if (VUSERS_FILE !== '/etc/smtpd/vusers') {
+    log(`skipping OpenSMTPD reload for custom vusers file ${VUSERS_FILE}`);
+    return true;
+  }
   const smtpctl = existsSync('/usr/sbin/smtpctl') ? '/usr/sbin/smtpctl' : 'smtpctl';
   let result = spawnSync(smtpctl, ['update', 'table', 'vusers'], {
     encoding: 'utf8',
@@ -327,35 +380,30 @@ function reloadOpenSmtpd() {
 
 async function syncOnce() {
   const users = await fetchForgejoUsers();
-  const mapped = new Map();
+  const owners = readOwners();
+  const previousOwners = serializeMailboxOwners(owners);
+  const reserved = staticLocals();
+  const plan = planMailboxAssignments({
+    users,
+    owners,
+    staticLocals: reserved,
+    occupiedLocals: listExistingLocals(),
+    domain: MAIL_DOMAIN
+  });
 
-  for (const user of users) {
-    if (!isActiveUser(user)) continue;
-    const result = mapForgejoUser(user);
-    if (result.error) {
-      const label =
-        user && typeof user === 'object' ? (user.login ?? user.id ?? '?') : '?';
-      log(`skipping Forgejo user ${JSON.stringify(label)}: ${result.error}`);
-      continue;
-    }
-    const list = mapped.get(result.local) || [];
-    list.push(result.login);
-    mapped.set(result.local, list);
+  for (const skipped of plan.skipped) {
+    const label = skipped.login || skipped.userId || '?';
+    log(`skipping Forgejo user ${JSON.stringify(label)}: ${skipped.reason}`);
   }
 
-  const forgejoLocals = new Set();
-  for (const [local, logins] of [...mapped.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const unique = [...new Set(logins)].sort();
-    if (unique.length > 1) {
-      log(
-        `skipping mailbox ${local}@${MAIL_DOMAIN}: multiple active Forgejo users map to it (${unique.join(', ')})`
-      );
-      continue;
-    }
-    forgejoLocals.add(local);
+  const nextOwners = serializeMailboxOwners(plan.owners);
+  if (nextOwners !== previousOwners) {
+    writeOwners(nextOwners);
+    log(`updated ${MAILBOX_MAP_FILE}: ${Object.keys(plan.owners).length} mailbox owner(s)`);
   }
 
-  const desired = new Set([...staticLocals(), ...forgejoLocals]);
+  const desired = new Set(reserved);
+  for (const local of plan.assigned.values()) desired.add(local);
   const kept = new Set();
   for (const local of [...desired].sort()) {
     if (ensureMailbox(local)) kept.add(local);

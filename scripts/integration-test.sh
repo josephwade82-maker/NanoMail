@@ -10,18 +10,20 @@ if [ "${NANOMAIL_TEST_IN_CONTAINER:-}" != "1" ] && [ ! -f /etc/smtpd/smtpd.conf 
     echo "error: docker is required to reach the mailserver container" >&2
     exit 2
   fi
-  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
   SELF="$SCRIPT_DIR/$(basename -- "$0")"
   exec docker compose exec -T mailserver env NANOMAIL_TEST_IN_CONTAINER=1 sh -s -- "$@" < "$SELF"
 fi
 
 exec node --input-type=module - "$@" <<'NODE'
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -40,6 +42,9 @@ const maildirRoot = path.resolve(process.env.MAILDIR_ROOT || '/var/mail/vmail');
 const senderListsDir = path.resolve(process.env.SENDER_LISTS_DIR || '/var/lib/rspamd-maps/user');
 const dkimDir = path.resolve(process.env.NANOMAIL_TEST_DKIM_DIR || '/var/lib/rspamd/dkim');
 const migrationScript = process.env.NANOMAIL_TEST_MIGRATION_SCRIPT || '/usr/local/bin/migrate-sender-lists.mjs';
+const syncScript = process.env.NANOMAIL_TEST_SYNC_SCRIPT || '/usr/local/bin/forgejo-sync.mjs';
+const mappingModule = process.env.NANOMAIL_TEST_MAPPING_MODULE || '/usr/local/webmail/src/lib/server/forgejoMailboxMap.mjs';
+const webmailBuild = process.env.NANOMAIL_TEST_WEBMAIL_BUILD || '/app/build';
 const testExternalIp = process.env.NANOMAIL_TEST_EXTERNAL_IP || '203.0.113.2';
 
 let passed = 0;
@@ -1021,6 +1026,386 @@ async function main() {
       check(rerunUnchanged, 'sender-list migration rerun keeps maps and backups unchanged');
     } finally {
       await fs.rm(migrationRoot, { recursive: true, force: true });
+    }
+  });
+
+  await runSection('Forgejo mailbox mapping', async () => {
+    const mapping = await import(pathToFileURL(mappingModule).href);
+    const mock = { user: null, users: [] };
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const url = new URL(req.url || '/', 'http://127.0.0.1');
+        if (req.method === 'POST' && url.pathname === '/login/oauth/access_token') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'integration-test-token' }));
+          return;
+        }
+        if (req.method === 'GET' && url.pathname === '/api/v1/user') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(mock.user));
+          return;
+        }
+        if (
+          req.method === 'GET' &&
+          (url.pathname === '/api/v1/admin/users' || url.pathname === '/api/v1/users/search')
+        ) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify(
+              url.pathname === '/api/v1/admin/users' ? mock.users : { data: mock.users }
+            )
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: 'not found' }));
+      });
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const mockAddress = server.address();
+    const mockPort = typeof mockAddress === 'object' && mockAddress ? mockAddress.port : 0;
+    const mockUrl = `http://127.0.0.1:${mockPort}`;
+    const roots = [];
+    const syncHasDir = async (root, name) =>
+      fs.stat(path.join(root, name)).then((stat) => stat.isDirectory()).catch(() => false);
+
+    try {
+      const staticLocals = mapping.parseStaticLocals('postmaster, Admin ');
+      let plan = mapping.planMailboxAssignments({
+        users: [{ id: 1, login: 'alice', email: `alice@${domain}`, active: true }],
+        owners: {},
+        staticLocals,
+        occupiedLocals: new Set(),
+        domain
+      });
+      check(
+        plan.assigned.get('1') === 'alice' &&
+          plan.owners['1'] === 'alice' &&
+          plan.skipped.length === 0,
+        'mapper assigns a new valid Forgejo mailbox',
+        formatDetail({ assigned: [...plan.assigned], skipped: plan.skipped })
+      );
+
+      plan = mapping.planMailboxAssignments({
+        users: [
+          { id: 2, login: 'postmaster', email: 'other@other.invalid', active: true },
+          { id: 3, login: 'bob', email: `postmaster@${domain}`, active: true }
+        ],
+        owners: {},
+        staticLocals,
+        occupiedLocals: new Set(['postmaster']),
+        domain
+      });
+      check(
+        plan.assigned.size === 0 &&
+          Object.keys(plan.owners).length === 0 &&
+          plan.skipped.length === 2 &&
+          plan.skipped.every((item) => item.code === 'reserved'),
+        'mapper refuses static MAIL_USERS names chosen by login or email',
+        formatDetail(plan.skipped)
+      );
+
+      plan = mapping.planMailboxAssignments({
+        users: [
+          { id: 4, login: 'carol', email: `shared@${domain}`, active: true },
+          { id: 5, login: 'shared', email: '', active: true }
+        ],
+        owners: {},
+        staticLocals,
+        occupiedLocals: new Set(),
+        domain
+      });
+      check(
+        plan.assigned.size === 0 &&
+          plan.skipped.length === 2 &&
+          plan.skipped.every((item) => item.code === 'collision'),
+        'two active Forgejo users that map to one mailbox are both skipped',
+        formatDetail(plan.skipped)
+      );
+
+      plan = mapping.planMailboxAssignments({
+        users: [
+          { id: 1, login: 'renamed', email: `renamed@${domain}`, active: true },
+          { id: 6, login: 'alice', email: `alice@${domain}`, active: true }
+        ],
+        owners: { 1: 'alice' },
+        staticLocals,
+        occupiedLocals: new Set(['alice']),
+        domain
+      });
+      check(
+        plan.assigned.get('1') === 'alice' &&
+          !plan.assigned.has('6') &&
+          plan.skipped.some((item) => item.userId === '6' && item.code === 'owned'),
+        'an existing owner keeps the mailbox and another user cannot claim it',
+        formatDetail({ assigned: [...plan.assigned], skipped: plan.skipped })
+      );
+
+      plan = mapping.planMailboxAssignments({
+        users: [{ id: 7, login: 'taken', email: `taken@${domain}`, active: true }],
+        owners: {},
+        staticLocals,
+        occupiedLocals: new Set(['taken']),
+        domain
+      });
+      check(
+        plan.assigned.size === 0 && plan.skipped[0]?.code === 'existing',
+        'mapper refuses an existing mailbox that has no owner entry',
+        formatDetail(plan.skipped)
+      );
+
+      const reservedResolved = mapping.resolveOwnedMailbox(
+        1,
+        { 1: 'postmaster' },
+        staticLocals
+      );
+      check(
+        reservedResolved.local === null,
+        'OAuth mailbox lookup rejects a static mailbox even if it appears in the owner map',
+        formatDetail(reservedResolved)
+      );
+
+      const syncRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nanomail-forgejo-sync-'));
+      roots.push(syncRoot);
+      const syncMaildir = path.join(syncRoot, 'maildir');
+      const syncVusers = path.join(syncRoot, 'vusers');
+      const syncMap = path.join(syncRoot, 'forgejo-mailboxes.json');
+      await fs.mkdir(path.join(syncMaildir, 'taken', 'new'), { recursive: true });
+      await fs.writeFile(syncVusers, `postmaster@${domain}\tvmail\n`);
+      const syncEnv = {
+        ...process.env,
+        FORGEJO_URL: mockUrl,
+        FORGEJO_ADMIN_TOKEN: 'integration-test-admin-token',
+        FORGEJO_SYNC_ENABLED: 'true',
+        FORGEJO_SYNC_INTERVAL: '300',
+        MAIL_DOMAIN: domain,
+        MAILDIR_ROOT: syncMaildir,
+        MAIL_VUSERS_FILE: syncVusers,
+        MAIL_USERS: 'postmaster',
+        FORGEJO_MAILBOX_MAP: syncMap,
+        SUPERVISOR_CONF: path.join(syncRoot, 'supervisord.conf')
+      };
+      const runSync = async () => {
+        const result = await execFileAsync(process.execPath, [syncScript, '--once'], {
+          env: syncEnv,
+          timeout: Math.max(waitTimeout, 15000)
+        });
+        return `${result.stdout || ''}${result.stderr || ''}`;
+      };
+      const readSyncVusers = async () => {
+        const raw = await fs.readFile(syncVusers, 'utf8');
+        return raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).sort();
+      };
+      const readSyncOwners = async () => {
+        const parsed = JSON.parse(await fs.readFile(syncMap, 'utf8'));
+        return parsed.owners;
+      };
+
+      mock.users = [
+        { id: 1, login: 'alice', email: `alice@${domain}`, active: true },
+        { id: 2, login: 'postmaster', email: `postmaster@${domain}`, active: true },
+        { id: 3, login: 'taken', email: `taken@${domain}`, active: true }
+      ];
+      const firstLog = await runSync();
+      const firstOwners = await readSyncOwners();
+      const firstVusers = await readSyncVusers();
+      check(
+        JSON.stringify(firstOwners) === JSON.stringify({ 1: 'alice' }),
+        'forgejo-sync maps only the allowed new Forgejo user',
+        formatDetail(firstOwners)
+      );
+      check(
+        firstVusers.join('\n') ===
+          [`alice@${domain}\tvmail`, `postmaster@${domain}\tvmail`].join('\n'),
+        'forgejo-sync keeps reserved and existing mailboxes unchanged',
+        formatDetail(firstVusers)
+      );
+      check(
+        /reserved by MAIL_USERS/.test(firstLog) &&
+          /already exists and is not mapped/.test(firstLog),
+        'forgejo-sync logs reserved and existing mailbox collisions',
+        formatDetail(firstLog, 500)
+      );
+
+      mock.users = [
+        { id: 1, login: 'renamed', email: `renamed@${domain}`, active: true },
+        { id: 2, login: 'alice', email: `alice@${domain}`, active: true },
+        { id: 3, login: 'dupe', email: `shared@${domain}`, active: true },
+        { id: 4, login: 'shared', email: 'other@other.invalid', active: true },
+        { id: 5, login: 'postmaster', email: `postmaster@${domain}`, active: true },
+        { id: 6, login: 'taken', email: `taken@${domain}`, active: true }
+      ];
+      const secondLog = await runSync();
+      const secondOwners = await readSyncOwners();
+      const secondVusers = await readSyncVusers();
+      check(
+        JSON.stringify(secondOwners) === JSON.stringify({ 1: 'alice' }),
+        'forgejo-sync keeps stored mailbox ownership after login and email changes',
+        formatDetail(secondOwners)
+      );
+      check(
+        secondVusers.join('\n') ===
+          [`alice@${domain}\tvmail`, `postmaster@${domain}\tvmail`].join('\n') &&
+          !(await syncHasDir(syncMaildir, 'shared')) &&
+          !(await syncHasDir(syncMaildir, 'renamed')),
+        'forgejo-sync does not provision colliding or renamed candidates',
+        formatDetail({ vusers: secondVusers, log: secondLog.slice(0, 500) })
+      );
+      check(
+        /already mapped to another Forgejo user/.test(secondLog) &&
+          /multiple active Forgejo users map to shared/.test(secondLog),
+        'forgejo-sync logs owners and active-user collisions',
+        formatDetail(secondLog, 500)
+      );
+
+      const webmailRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nanomail-forgejo-oauth-'));
+      roots.push(webmailRoot);
+      const oauthMaildir = path.join(webmailRoot, 'maildir');
+      const oauthVusers = path.join(webmailRoot, 'vusers');
+      const oauthMap = path.join(webmailRoot, 'forgejo-mailboxes.json');
+      await fs.mkdir(path.join(oauthMaildir, 'postmaster', 'cur'), { recursive: true });
+      await fs.mkdir(path.join(oauthMaildir, 'alice', 'cur'), { recursive: true });
+      await fs.writeFile(
+        oauthVusers,
+        `postmaster@${domain}\tvmail\nalice@${domain}\tvmail\n`
+      );
+      await fs.writeFile(oauthMap, mapping.serializeMailboxOwners({ 1: 'alice' }));
+      const webmailPort = await new Promise((resolve, reject) => {
+        const probe = net.createServer();
+        probe.once('error', reject);
+        probe.listen(0, '127.0.0.1', () => {
+          const address = probe.address();
+          const port = typeof address === 'object' && address ? address.port : 0;
+          probe.close(() => resolve(port));
+        });
+      });
+      let webmailLog = '';
+      const webmail = spawn(process.execPath, [webmailBuild], {
+        env: {
+          ...process.env,
+          PORT: String(webmailPort),
+          HOST: '127.0.0.1',
+          NODE_ENV: 'production',
+          ORIGIN: `http://127.0.0.1:${webmailPort}`,
+          FORGEJO_URL: mockUrl,
+          FORGEJO_CLIENT_ID: 'integration-test-client',
+          FORGEJO_CLIENT_SECRET: 'integration-test-secret',
+          SESSION_SECRET: 'integration-test-session-secret-not-for-production',
+          MAIL_DOMAIN: domain,
+          MAIL_USERS: 'postmaster',
+          MAIL_VUSERS_FILE: oauthVusers,
+          MAILDIR_ROOT: oauthMaildir,
+          FORGEJO_MAILBOX_MAP: oauthMap,
+          RSPAMD_URL: 'http://127.0.0.1:1',
+          SENDER_LISTS_DIR: path.join(webmailRoot, 'maps')
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      webmail.stdout.on('data', (chunk) => {
+        webmailLog = `${webmailLog}${chunk}`.slice(-4000);
+      });
+      webmail.stderr.on('data', (chunk) => {
+        webmailLog = `${webmailLog}${chunk}`.slice(-4000);
+      });
+      try {
+        await waitFor(async () => {
+          try {
+            const response = await fetch(`http://127.0.0.1:${webmailPort}/login`, {
+              signal: AbortSignal.timeout(1000)
+            });
+            return response.ok;
+          } catch {
+            return false;
+          }
+        }, 15000, 'OAuth test webmail process');
+        const oauthCallback = async (user) => {
+          mock.user = user;
+          const login = await fetch(`http://127.0.0.1:${webmailPort}/auth/login`, {
+            redirect: 'manual'
+          });
+          const location = login.headers.get('location') || '';
+          const state = new URL(location).searchParams.get('state') || '';
+          const setCookies = typeof login.headers.getSetCookie === 'function'
+            ? login.headers.getSetCookie()
+            : [login.headers.get('set-cookie') || ''];
+          const cookieFor = (name) => {
+            for (const header of setCookies) {
+              const match = header.match(new RegExp(`(?:^|[;, ])${name}=([^;]*)`));
+              if (match) return `${name}=${match[1]}`;
+            }
+            return '';
+          };
+          const cookie = [cookieFor('oauth_state'), cookieFor('oauth_verifier')]
+            .filter(Boolean)
+            .join('; ');
+          const callback = await fetch(
+            `http://127.0.0.1:${webmailPort}/auth/callback?code=test-code&state=${encodeURIComponent(state)}`,
+            { redirect: 'manual', headers: { cookie } }
+          );
+          const callbackCookies = typeof callback.headers.getSetCookie === 'function'
+            ? callback.headers.getSetCookie()
+            : [callback.headers.get('set-cookie') || ''];
+          return {
+            location: callback.headers.get('location') || '',
+            hasSession: callbackCookies.some((header) => header.startsWith('nanomail_session='))
+          };
+        };
+
+        const reserved = await oauthCallback({
+          id: 99,
+          login: 'postmaster',
+          email: `postmaster@${domain}`,
+          active: true
+        });
+        check(
+          reserved.location === '/login?error=no_mailbox' && !reserved.hasSession,
+          'OAuth rejects a Forgejo user that chooses a reserved static mailbox name',
+          formatDetail({ reserved, log: webmailLog }, 500)
+        );
+
+        const claimed = await oauthCallback({
+          id: 2,
+          login: 'alice',
+          email: `alice@${domain}`,
+          active: true
+        });
+        check(
+          claimed.location === '/login?error=no_mailbox' && !claimed.hasSession,
+          'OAuth rejects an unmapped Forgejo user that chooses an existing mailbox name',
+          formatDetail({ claimed, log: webmailLog }, 500)
+        );
+
+        const owner = await oauthCallback({
+          id: 1,
+          login: 'renamed',
+          email: `renamed@${domain}`,
+          active: true
+        });
+        check(
+          owner.location === '/inbox' && owner.hasSession,
+          'OAuth signs in the mapped owner by Forgejo user ID after login and email changes',
+          formatDetail({ owner, log: webmailLog }, 500)
+        );
+      } finally {
+        const exited = new Promise((resolve) => webmail.once('exit', resolve));
+        if (webmail.exitCode === null && webmail.signalCode === null) webmail.kill('SIGTERM');
+        await Promise.race([exited, sleep(2000)]);
+        if (webmail.exitCode === null && webmail.signalCode === null) {
+          webmail.kill('SIGKILL');
+          await Promise.race([exited, sleep(1000)]);
+        }
+      }
+    } finally {
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      for (const root of roots) {
+        await fs.rm(root, { recursive: true, force: true });
+      }
     }
   });
 

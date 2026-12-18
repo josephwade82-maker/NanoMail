@@ -33,9 +33,8 @@ check_space() {
     log "warning: could not read free space on $MAIL_MOUNT"
     return 1
   fi
-  set -- $(printf '%s\n' "$df_output" | awk 'NR == 2 { print $2, $3, $4 }')
-  total_kb=${1:-}
-  avail_kb=${3:-}
+  total_kb=$(printf '%s\n' "$df_output" | awk 'NR == 2 { print $2 }')
+  avail_kb=$(printf '%s\n' "$df_output" | awk 'NR == 2 { print $4 }')
   case "$total_kb:$avail_kb" in
     *[!0-9:]*|:*|*:)
       log "warning: could not read free space on $MAIL_MOUNT"

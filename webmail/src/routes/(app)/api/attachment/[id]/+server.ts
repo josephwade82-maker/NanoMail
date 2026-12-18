@@ -1,5 +1,5 @@
 import { error } from '@sveltejs/kit';
-import { getAttachment } from '$lib/server/mail';
+import { getAttachment, MailLimitError } from '$lib/server/mail';
 import type { MailFolder } from '$lib/types';
 import type { RequestHandler } from './$types';
 
@@ -8,10 +8,16 @@ export const GET: RequestHandler = async ({ locals, params, url }) => {
   const rawFolder = url.searchParams.get('folder');
   const folder: MailFolder = rawFolder === 'sent' || rawFolder === 'junk' ? rawFolder : 'inbox';
   const rawIndex = url.searchParams.get('index');
-  if (!rawIndex || !/^\d+$/.test(rawIndex)) error(400, 'Bad attachment index');
-  const index = Number(rawIndex);
+  const index = rawIndex && /^\d+$/.test(rawIndex) ? Number(rawIndex) : NaN;
+  if (!Number.isSafeInteger(index)) error(400, 'Bad attachment index');
 
-  const attachment = await getAttachment(locals.user.local, folder, params.id, index);
+  let attachment;
+  try {
+    attachment = await getAttachment(locals.user.local, folder, params.id, index);
+  } catch (err) {
+    if (err instanceof MailLimitError) error(413, err.message);
+    throw err;
+  }
   if (!attachment) error(404, 'Attachment not found');
 
   const fallback = attachment.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'attachment';

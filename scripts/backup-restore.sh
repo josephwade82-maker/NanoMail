@@ -95,9 +95,6 @@ if [ "${NANOMAIL_BACKUP_IN_CONTAINER:-}" != 1 ] && [ ! -f /etc/smtpd/smtpd.conf 
   archive=${1:-}
   if [ -n "$archive" ] && [ "$archive" != "-" ]; then
     [ -f "$archive" ] || die "archive not found: $archive"
-    if ! compose_exec validate < "$archive"; then
-      die "archive validation failed: $archive"
-    fi
     if ! compose_exec restore < "$archive"; then
       die "restore failed"
     fi
@@ -147,6 +144,8 @@ normalize_path() {
 
 listing_tmp=
 backup_tmp=
+archive_tmp=
+stage_tmp=
 services_stopped=0
 SERVICES_STOP_ORDER="smtpd webmail forgejo-sync rspamd-updater rspamd"
 SERVICES_START_ORDER="rspamd rspamd-updater smtpd forgejo-sync webmail"
@@ -202,14 +201,20 @@ start_services() {
 cleanup() {
   status=$?
   trap - EXIT INT TERM
-  if [ -n "$listing_tmp" ]; then
-    rm -f "$listing_tmp"
-  fi
-  if [ -n "$backup_tmp" ]; then
-    rm -f -- "$backup_tmp"
-  fi
   if [ "$services_stopped" -eq 1 ]; then
     start_services
+  fi
+  if [ -n "$listing_tmp" ]; then
+    rm -f -- "$listing_tmp" 2>/dev/null || true
+  fi
+  if [ -n "$backup_tmp" ]; then
+    rm -f -- "$backup_tmp" 2>/dev/null || true
+  fi
+  if [ -n "$archive_tmp" ]; then
+    rm -f -- "$archive_tmp" 2>/dev/null || true
+  fi
+  if [ -n "$stage_tmp" ]; then
+    rm -rf -- "$stage_tmp" 2>/dev/null || true
   fi
   exit "$status"
 }
@@ -297,6 +302,27 @@ validate_listing() {
   ' "$1"
 }
 
+validate_types() {
+  LC_ALL=C awk '
+    BEGIN { bad = 0; count = 0 }
+    {
+      count++
+      type = substr($0, 1, 1)
+      if (type != "-" && type != "d") {
+        printf "unsafe archive entry type: %s\n", type > "/dev/stderr"
+        bad = 1
+      }
+    }
+    END {
+      if (count == 0) {
+        print "archive listing is empty" > "/dev/stderr"
+        exit 1
+      }
+      if (bad) exit 1
+    }
+  ' "$1"
+}
+
 validate_archive() {
   source=$1
   if [ "$source" != "-" ] && [ ! -f "$source" ]; then
@@ -307,28 +333,31 @@ validate_archive() {
     log "error: could not create a temporary file"
     return 1
   }
-  if [ "$source" = "-" ]; then
-    if ! tar -tzf - > "$listing_tmp"; then
-      rm -f "$listing_tmp"
-      listing_tmp=
-      log "error: input is not a valid gzip-compressed tar archive"
-      return 1
-    fi
-  else
-    if ! tar -tzf "$source" > "$listing_tmp"; then
-      rm -f "$listing_tmp"
-      listing_tmp=
-      log "error: not a valid gzip-compressed tar archive: $source"
-      return 1
-    fi
+  if ! tar -tzf "$source" > "$listing_tmp"; then
+    rm -f -- "$listing_tmp"
+    listing_tmp=
+    log "error: not a valid gzip-compressed tar archive: $source"
+    return 1
   fi
   if ! validate_listing "$listing_tmp"; then
-    rm -f "$listing_tmp"
+    rm -f -- "$listing_tmp"
     listing_tmp=
     log "error: archive does not contain the expected NanoMail backup paths"
     return 1
   fi
-  rm -f "$listing_tmp"
+  if ! LC_ALL=C tar -tvzf "$source" > "$listing_tmp"; then
+    rm -f -- "$listing_tmp"
+    listing_tmp=
+    log "error: could not read the archive file list: $source"
+    return 1
+  fi
+  if ! validate_types "$listing_tmp"; then
+    rm -f -- "$listing_tmp"
+    listing_tmp=
+    log "error: archive contains a symlink or special file"
+    return 1
+  fi
+  rm -f -- "$listing_tmp"
   listing_tmp=
   return 0
 }
@@ -384,24 +413,65 @@ apply_permissions() {
   done
 }
 
+validate_stage() {
+  if [ ! -d "$staged_mail" ] || [ ! -d "$staged_dkim" ] || [ ! -d "$staged_maps" ]; then
+    log "error: archive did not extract the expected NanoMail directories"
+    return 1
+  fi
+  unsafe=$(find "$stage_tmp" ! -type d ! -type f -print) || {
+    log "error: could not inspect the extracted files"
+    return 1
+  }
+  if [ -n "$unsafe" ]; then
+    log "error: archive contains a symlink or special file"
+    return 1
+  fi
+  return 0
+}
+
 restore_action() {
   source=${1:--}
-  if [ "$source" != "-" ]; then
-    validate_archive "$source" || return 1
+  archive_file=$source
+  if [ "$source" = "-" ]; then
+    archive_tmp=$(mktemp "${TMPDIR:-/tmp}/nanomail-restore-archive.XXXXXX") || {
+      log "error: could not create a temporary archive file"
+      return 1
+    }
+    if ! cat > "$archive_tmp"; then
+      log "error: could not read archive from stdin"
+      return 1
+    fi
+    archive_file=$archive_tmp
   fi
+  validate_archive "$archive_file" || return 1
+  stage_tmp=$(mktemp -d "${TMPDIR:-/tmp}/nanomail-restore-stage.XXXXXX") || {
+    log "error: could not create a staging directory"
+    return 1
+  }
+  staged_mail="$stage_tmp/$mail_rel"
+  staged_dkim="$stage_tmp/$dkim_rel"
+  staged_maps="$stage_tmp/$maps_rel"
+  log "extracting archive into staging directory"
+  if ! tar -xzf "$archive_file" -C "$stage_tmp" "$mail_rel" "$dkim_rel" "$maps_rel"; then
+    log "error: could not extract backup archive"
+    return 1
+  fi
+  validate_stage || return 1
   stop_services
   log "restoring mail files ($mail_abs), DKIM keys ($dkim_abs) and sender maps ($maps_abs)"
+  mkdir -p "$(dirname "$mail_abs")" "$(dirname "$dkim_abs")" "$(dirname "$maps_abs")"
   rm -rf "$mail_abs" "$dkim_abs" "$maps_abs"
-  if [ "$source" = "-" ]; then
-    if ! tar -xzf - -C / "$mail_rel" "$dkim_rel" "$maps_rel"; then
-      log "error: could not extract backup archive"
-      return 1
-    fi
-  else
-    if ! tar -xzf "$source" -C / "$mail_rel" "$dkim_rel" "$maps_rel"; then
-      log "error: could not extract backup archive: $source"
-      return 1
-    fi
+  if ! mv "$staged_mail" "$mail_abs"; then
+    log "error: could not install restored mail files"
+    return 1
+  fi
+  if ! mv "$staged_dkim" "$dkim_abs"; then
+    log "error: could not install restored DKIM keys"
+    return 1
+  fi
+  if ! mv "$staged_maps" "$maps_abs"; then
+    log "error: could not install restored sender maps"
+    return 1
   fi
   apply_permissions
   start_services

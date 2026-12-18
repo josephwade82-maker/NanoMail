@@ -3,6 +3,7 @@ import { senderAddress } from '$lib/format';
 import {
   deleteMessage,
   getMessage,
+  MailLimitError,
   moveMessageToInbox,
   moveMessageToJunk,
   readMessageRaw
@@ -36,7 +37,13 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const user = locals.user;
   if (!user) redirect(303, '/login');
   const folder = folderOf(url);
-  const message = await getMessage(user.local, folder, params.id);
+  let message;
+  try {
+    message = await getMessage(user.local, folder, params.id);
+  } catch (err) {
+    if (err instanceof MailLimitError) error(413, err.message);
+    throw err;
+  }
   if (!message) error(404, 'Message not found');
   const sender = normalizeSenderAddress(senderAddress(message.from));
   const senderList = sender ? await getSenderList(user.local, sender) : null;
@@ -78,6 +85,7 @@ export const actions: Actions = {
     try {
       raw = await readMessageRaw(user.local, 'inbox', params.id);
     } catch (err) {
+      if (err instanceof MailLimitError) return fail(413, { error: err.message });
       console.error('[mail] read message for spam training failed:', err);
       return fail(500, { error: 'Could not read the message.' });
     }
@@ -104,6 +112,7 @@ export const actions: Actions = {
     try {
       raw = await readMessageRaw(user.local, 'junk', params.id);
     } catch (err) {
+      if (err instanceof MailLimitError) return fail(413, { error: err.message });
       console.error('[mail] read message for ham training failed:', err);
       return fail(500, { error: 'Could not read the message.' });
     }

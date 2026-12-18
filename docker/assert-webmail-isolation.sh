@@ -54,6 +54,8 @@ assert_no_read_write "$TLS_KEY_FILE"
 assert_no_write "$ROOT/etc/smtpd"
 assert_no_write "$ROOT/etc/smtpd/tls"
 assert_no_access "$ACME_DIR"
+# The webmail reads the Forgejo mailbox owner map here, but must not change it.
+assert_no_write "$ROOT/var/lib/mailserver"
 
 # Redis data and RSPAMD state, including DKIM keys and DNS record files.
 assert_no_access "$REDIS_DIR"

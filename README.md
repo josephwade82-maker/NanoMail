@@ -17,6 +17,7 @@ docker/entrypoint.sh        Creates the 5 GB mail filesystem, tables, temporary 
 docker/smtpd.conf           OpenSMTPD template (MX, submission, RSPAMD filter, Maildir)
 docker/supervisord.conf     Runs Redis, RSPAMD, OpenSMTPD, TLS manager, Forgejo sync, updater and webmail
 docker/tls-acme.sh          Issues and renews the OpenSMTPD TLS certificate with acme.sh
+docker/cloudflare-dns.mjs   Creates and updates Cloudflare DNS records for mail and webmail
 docker/forgejo-sync.mjs     Provisions and removes mailboxes to follow active Forgejo users
 docker/migrate-sender-lists.mjs  Converts legacy global sender-list entries to mailbox-scoped entries at startup
 docker/rspamd/local.d/      RSPAMD settings: RBL, greylist, multimap, DKIM signing, Redis, logging
@@ -24,6 +25,7 @@ docker/rspamd-update.sh     Refreshes blacklist/whitelist maps on a timer
 docker/storage-watch.sh     Logs a warning when free space on the mail filesystem is low
 docker/assert-webmail-isolation.sh  Startup check for webmail file permissions
 scripts/backup-restore.sh  Backs up and restores mail files, DKIM keys and sender maps
+scripts/cloudflare-dns.sh  Runs one Cloudflare DNS sync in the running container
 scripts/smoke-test.sh      Builds and runs an isolated Compose stack and runs all smoke checks
 scripts/e2e-test.sh        Alias for smoke-test.sh
 scripts/integration-test.sh Mail-server integration checks for a running Compose stack
@@ -32,19 +34,20 @@ webmail/                    SvelteKit webmail app (adapter-node)
 
 ## Quick start
 
-1. Copy `.env.example` to `.env` and fill in the values.
+1. Copy `.env.example` to `.env` and fill in the values. The defaults use domain `nano-cloud.cc` and hostname `mail.nano-cloud.cc`.
 2. Create a Forgejo OAuth2 application (user **Settings → Applications → Create OAuth2 Application**):
-   - Redirect URI: `<ORIGIN>/auth/callback` (for example `http://localhost:3000/auth/callback`)
+   - Redirect URI: `<ORIGIN>/auth/callback` (the default `ORIGIN` is `http://mail.nano-cloud.cc:3000`, so use `http://mail.nano-cloud.cc:3000/auth/callback`)
    - Copy the Client ID and Client Secret into `.env`.
 3. Generate a session secret: `openssl rand -hex 32`.
 4. Optional: provision mailboxes from Forgejo. Create a Forgejo site administrator access token with the `read:admin` scope and set `FORGEJO_ADMIN_TOKEN` in `.env` (see **Forgejo mailbox provisioning**). `MAIL_USERS` (default `postmaster`) lists extra static mailboxes that are always provisioned. Each mailbox name becomes `name@MAIL_DOMAIN`. Without `FORGEJO_ADMIN_TOKEN`, only the static `MAIL_USERS` mailboxes exist. The webmail accepts sign-in only for an active mailbox with an existing Maildir folder, so a Forgejo account without one is refused and cannot use an old or stray mail folder.
-5. Start the stack:
+5. Optional: set `CLOUDFLARE_API_TOKEN` in `.env` to let the container manage Cloudflare DNS records for `nano-cloud.cc` automatically (see **Cloudflare DNS automation**).
+6. Start the stack:
 
 ```bash
 docker compose up -d --build
 ```
 
-The webmail UI is at `http://localhost:3000` (or your `ORIGIN`).
+The webmail UI is at `http://localhost:3000` (or your `ORIGIN`; the `.env.example` default is `http://mail.nano-cloud.cc:3000`).
 
 Automatic Let's Encrypt issuance is enabled by default. It replaces the temporary self-signed fallback once `MAIL_HOSTNAME` resolves to this server and port 80 is reachable (see **Automatic TLS certificates (ACME)**). Mounted certificates in `/etc/smtpd/tls` are kept as they are.
 
@@ -100,13 +103,15 @@ FORGEJO_SYNC_INTERVAL=300
 
 ### Mailbox names and behavior
 
-- The mailbox name is derived exactly like the webmail OAuth mapping: when the Forgejo email uses `MAIL_DOMAIN`, the email prefix is used; otherwise the Forgejo login is used, lowercased. The result must match `^[a-z0-9][a-z0-9._-]{0,63}$`. Invalid names are logged and skipped. If two active Forgejo users map to the same mailbox name, that name is skipped and logged.
+- For a new active Forgejo user, the preferred mailbox name comes from the email prefix when the email uses `MAIL_DOMAIN`, otherwise from the login, lowercased. The result must match `^[a-z0-9][a-z0-9._-]{0,63}$`. Names reserved by `MAIL_USERS`, names of existing mailboxes or vusers entries, and names already mapped to another Forgejo user are refused and logged. If two active Forgejo users map to the same new name, both users are skipped and the collision is logged.
+- Mailbox ownership is stored by stable Forgejo user ID in `/var/lib/mailserver/forgejo-mailboxes.json` (override with `FORGEJO_MAILBOX_MAP`). A mapped user keeps the same mailbox after login or email changes. Inactive or deleted users keep their ownership entry and Maildir, so their mail returns when enabled again and another Forgejo user cannot claim it. Existing mailboxes without an owner entry are treated as reserved and are not assigned automatically.
 - Only active users are provisioned: users with `active: false`, `is_active: false` or `prohibit_login: true` are skipped. Deleted, disabled and login-prohibited Forgejo users are removed from `/etc/smtpd/vusers`, so new SMTP delivery and webmail sessions stop working for them. Their Maildir folder stays on disk, so their mail returns if the account is enabled again.
 - On each run, all Forgejo pages are fetched before any change is applied. If the API request fails (network error, HTTP error, bad token), the previous `/etc/smtpd/vusers` and mailboxes remain unchanged and the service tries again at the next interval.
 - Missing Maildir folders (inbox, `.Sent`, `.Junk`, each with `tmp`, `new`, `cur`) are created and owned by `vmail:vmail`. `/etc/smtpd/vusers` is written atomically with mode `644` and contains the active Forgejo mailboxes plus the static `MAIL_USERS` list.
 - When the mailbox list changes, the service reloads OpenSMTPD with `smtpctl update table vusers` (no SMTP restart). If that fails, it falls back to `supervisorctl restart smtpd`. A failed reload is retried on the next sync.
-- `MAIL_USERS` (default `postmaster`) lists additional static mailboxes that are always provisioned, such as a postmaster account that is not in Forgejo. Do not list a Forgejo user in `MAIL_USERS` if their mailbox should follow their Forgejo status, because static entries stay active when the Forgejo user is disabled or removed.
-- The webmail accepts a Forgejo sign-in only when the derived mailbox name is in `/etc/smtpd/vusers` (or static `MAIL_USERS`) and its Maildir folder exists. Otherwise `/auth/callback` redirects to `/login?error=no_mailbox` without setting a session cookie. Existing sessions are also rejected after the mailbox is removed or its folder disappears.
+- `MAIL_USERS` (default `postmaster`) lists additional static mailboxes that are always provisioned, such as a postmaster account that is not in Forgejo. Static names are reserved and cannot be claimed by Forgejo users. Do not list a Forgejo user in `MAIL_USERS` if their mailbox should follow their Forgejo status, because static entries stay active when the Forgejo user is disabled or removed.
+- The webmail accepts a Forgejo sign-in only when the Forgejo user ID has an owner-map entry, the mapped local part is not reserved by `MAIL_USERS`, it is listed in `/etc/smtpd/vusers`, and its Maildir folder exists. Login and email choices do not grant access to a different mailbox. Otherwise `/auth/callback` redirects to `/login?error=no_mailbox` without setting a session cookie. Existing sessions are also rejected after the mailbox is removed or its folder disappears.
+- To keep mailboxes created by an older version, seed the owner map before the first sync. Use the Forgejo numeric user ID as the key and the existing local part as the value, for example `{"version":1,"owners":{"1":"alice"}}` in `/var/lib/mailserver/forgejo-mailboxes.json`. Run `node /usr/local/bin/forgejo-sync.mjs --once` in the container to apply it. An existing mailbox without an owner entry stays reserved and is removed from active `/etc/smtpd/vusers` entries until mapped.
 
 Check the service log:
 
@@ -193,6 +198,62 @@ To test with Let's Encrypt staging, set `ACME_SERVER=letsencrypt_test` and resta
 
 To use manual or mounted certificates, set `ACME_ENABLED=false`, place your certificate chain at `/etc/smtpd/tls/fullchain.pem` and private key at `/etc/smtpd/tls/key.pem` (for example over the `certs` volume), and restart the container. The entrypoint keeps existing files and fixes key permissions when the files are writable. Even with ACME enabled, a certificate that NanoMail did not generate or install is kept and is not overwritten; remove both files and restart to let ACME take over again. This includes an unmarked self-signed certificate left in the `certs` volume by an older NanoMail version: remove `/etc/smtpd/tls/fullchain.pem` and `/etc/smtpd/tls/key.pem` once and restart, and the entrypoint will create a fresh fallback that ACME replaces. To return to the self-signed fallback, disable ACME, remove both files and restart the container.
 
+## Cloudflare DNS automation
+
+The container can manage the DNS records for `nano-cloud.cc` through the Cloudflare API. The `cloudflare-dns` service runs on start and then every `CLOUDFLARE_DNS_INTERVAL` seconds (default 300). It is enabled when `CLOUDFLARE_API_TOKEN` is set and leaves the stack unchanged when the token is empty.
+
+It creates or updates these records in the Cloudflare zone for `MAIL_DOMAIN`:
+
+| Name | Type | Value |
+| --- | --- | --- |
+| `MAIL_HOSTNAME` (default `mail.nano-cloud.cc`) | A | detected server public IPv4 address |
+| `MAIL_HOSTNAME` | AAAA (optional) | `CLOUDFLARE_PUBLIC_IPV6` when set |
+| `nano-cloud.cc` | MX | `10 mail.nano-cloud.cc` |
+| `nano-cloud.cc` | TXT | `v=spf1 mx -all` |
+| `mail._domainkey.nano-cloud.cc` | TXT | DKIM value from `/var/lib/rspamd/dkim/dkim-value.txt` |
+| `_dmarc.nano-cloud.cc` | TXT | `v=DMARC1; p=quarantine; rua=mailto:postmaster@nano-cloud.cc` |
+
+The DKIM value is read after the entrypoint creates the key, so the published record matches the container key. Existing records with the same type and name are updated, matching SPF/DKIM/DMARC TXT records are updated, and unrelated TXT records are kept. The mail hostname `A`/`AAAA` records stay DNS-only (`proxied: false`) so SMTP traffic and the ACME HTTP-01 challenge reach the server directly.
+
+### Setup
+
+1. Add `nano-cloud.cc` as a zone in Cloudflare and set its nameservers at your domain registrar.
+2. In Cloudflare, create an API token at **My Profile → API Tokens → Create Token**. Use the **Edit zone DNS** template, or a custom token with `Zone:Read` and `Zone:DNS:Edit` for the zone `nano-cloud.cc`.
+3. Put the token in `.env` (or in the Portainer stack environment):
+
+```dotenv
+MAIL_DOMAIN=nano-cloud.cc
+MAIL_HOSTNAME=mail.nano-cloud.cc
+ORIGIN=http://mail.nano-cloud.cc:3000
+CLOUDFLARE_API_TOKEN=replace-with-cloudflare-api-token
+```
+
+4. Start or restart the stack: `docker compose up -d --build`. The container detects the server public IPv4 address with Cloudflare's trace endpoint (or `api.ipify.org` as a fallback) and creates the records.
+5. Open the webmail at `http://mail.nano-cloud.cc:3000` and make sure the Forgejo OAuth redirect URI is `http://mail.nano-cloud.cc:3000/auth/callback`. Open TCP ports 25, 80, 465, 587 and 3000 on the host firewall and NAT. Port 80 is needed for ACME HTTP-01; port 3000 serves the webmail.
+6. Check the sync log:
+
+```bash
+docker compose logs -f mailserver | grep cloudflare-dns
+```
+
+To run one sync by hand:
+
+```bash
+./scripts/cloudflare-dns.sh
+# or inside the container
+docker compose exec mailserver node /usr/local/bin/cloudflare-dns.mjs --once
+```
+
+### Options and notes
+
+- `CLOUDFLARE_PUBLIC_IP` overrides the detected public IPv4 address. Set it when auto-detection returns the wrong address.
+- `CLOUDFLARE_PUBLIC_IPV6` publishes an `AAAA` record. Set it only if the server accepts IPv6 connections on port 80 and the SMTP ports.
+- `CLOUDFLARE_DMARC_POLICY` accepts `none`, `quarantine` (default) or `reject`. Start with `none` while you check DMARC reports, then tighten it.
+- `CLOUDFLARE_ZONE_ID` skips the zone lookup. `CLOUDFLARE_TTL` sets the record TTL in seconds, or `1` for automatic (default 300).
+- `CLOUDFLARE_DNS_ENABLED=false` keeps the token in `.env` but stops DNS changes.
+- Cloudflare DNS cannot set reverse DNS (`PTR`). Set the `PTR` record for the server IP to `mail.nano-cloud.cc` at your hosting provider.
+- Keep `mail.nano-cloud.cc` **DNS-only** (proxy off). Cloudflare's HTTP proxy does not forward SMTP, and a proxied record breaks the ACME HTTP-01 challenge on port 80. To serve the webmail over HTTPS, put a TLS reverse proxy or Cloudflare Tunnel in front of port 3000, set `ORIGIN` to that HTTPS URL, and update the Forgejo OAuth redirect URI.
+
 ## Mail storage (5 GB)
 
 On first start the entrypoint creates `/var/lib/mailserver/mail.img` with size `MAIL_STORAGE_SIZE` (default `5G`), formats it as ext4 and mounts it at `/var/mail`. The image lives on the `mailstore` Docker volume, so mail survives restarts. The filesystem cannot grow past 5 GB. The webmail sidebar shows used and total space.
@@ -239,7 +300,7 @@ Restore from an archive:
 ./scripts/backup-restore.sh restore - < nanomail-backup.tar.gz
 ```
 
-The restore command checks the archive paths first, then stops OpenSMTPD, webmail, Forgejo sync, RSPAMD and the map updater. It replaces `/var/mail/vmail`, `/var/lib/rspamd/dkim` and `/var/lib/rspamd-maps`, restores their owners and permissions, and starts the services again. Restore overwrites the current mail files, DKIM keys and sender maps. To restore only mail, or only one of the other data sets, extract the archive manually with `tar` from the repository root; the archive stores paths relative to `/` (for example `var/mail/vmail/<user>/...`).
+The restore command accepts a file or reads an archive from stdin. It checks the archive paths and file types first and rejects symlinks, hard links and special files. It extracts into a private staging directory, then stops OpenSMTPD, webmail, Forgejo sync, RSPAMD and the map updater only after extraction succeeds. It replaces `/var/mail/vmail`, `/var/lib/rspamd/dkim` and `/var/lib/rspamd-maps`, restores their owners and permissions, and starts the services again. Restore overwrites the current mail files, DKIM keys and sender maps. If validation or extraction fails, the current data stays unchanged. To restore only mail, or only one of the other data sets, extract the archive manually with `tar` from the repository root; the archive stores paths relative to `/` (for example `var/mail/vmail/<user>/...`).
 
 The script is also installed in the container as `/usr/local/bin/backup-restore.sh`. `docker compose exec mailserver /usr/local/bin/backup-restore.sh --help` shows the options for container-local use.
 
@@ -350,7 +411,7 @@ It waits for the container health endpoint, then runs the checks inside the `mai
 - Greylisting delays the first contact from a new external sender and accepts the retry after the timeout.
 - Mail sent through the internal relay gets a `DKIM-Signature` for `MAIL_DOMAIN` (selector `mail`, `rsa-sha256`), and the signature verifies against `dkim-value.txt`.
 
-The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack, its volumes and the test image. `./scripts/e2e-test.sh` is kept as an alias for the same script.
+The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. It disables Cloudflare DNS automation so it never changes real DNS records. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack, its volumes and the test image. `./scripts/e2e-test.sh` is kept as an alias for the same script.
 
 ## Integration tests
 
@@ -407,7 +468,7 @@ Replace `example.com` with `MAIL_DOMAIN` and `mail.example.com` with `MAIL_HOSTN
 | `example.com` | TXT (SPF) | `v=spf1 mx -all` |
 | `_dmarc.example.com` | TXT (DMARC) | `v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com` |
 
-Start DMARC with `p=none` while you check reports, then move to `p=quarantine` or `p=reject`. Set the reverse DNS (`PTR`) of the server IP to `mail.example.com`.
+Start DMARC with `p=none` while you check reports, then move to `p=quarantine` or `p=reject`. Set the reverse DNS (`PTR`) of the server IP to `mail.example.com`. For `nano-cloud.cc`, the **Cloudflare DNS automation** creates and updates these records automatically.
 
 ### Verify DKIM signing
 
@@ -469,10 +530,11 @@ docker compose exec mailserver rm -f /var/lib/rspamd/dkim/example.com.mail.key \
 - `/login` shows the sign-in page with **Sign in with Forgejo**.
 - `/auth/login` starts the OAuth2 authorization code flow with PKCE (state and verifier in short-lived HttpOnly cookies).
 - `/auth/callback` exchanges the code at `<FORGEJO_URL>/login/oauth/access_token`, reads the user from `<FORGEJO_URL>/api/v1/user`, and sets a signed HttpOnly session cookie (HMAC-SHA256 with `SESSION_SECRET`, 7 days).
-- The mailbox name is the Forgejo email prefix when the email uses `MAIL_DOMAIN`, otherwise the Forgejo login name, lowercased. The name must be valid (`a-z0-9._-`, starting with a letter or digit, at most 64 characters), be listed in `/etc/smtpd/vusers` (or static `MAIL_USERS`), and have an existing Maildir folder. Invalid characters are rejected, not removed, so one Forgejo account cannot map onto another mailbox. Other Forgejo accounts get a "no mailbox" or sign-in failed message and cannot read or send mail. `/auth/callback` redirects them to `/login?error=no_mailbox` without setting a session cookie. Existing sessions stop working when the mailbox is removed from the active mailbox list or its folder is missing.
-- The webmail runs as the unprivileged `vmail` user with no extra groups. It can access the mail store and update only the three sender-list map files in `/var/lib/rspamd-maps/user/`; it has no access to `/var/lib/rspamd` (DKIM keys, RSPAMD state and other maps), `/run/rspamd`, TLS keys, SMTP credentials, ACME state or Redis data. At startup the entrypoint runs `assert-webmail-isolation.sh` as `vmail`. It refuses to start the container if `vmail` can read or write these protected paths, can write config directories, or cannot write its sender maps. Redis, RSPAMD and the map updater also run as unprivileged users. Only supervisord, OpenSMTPD, the TLS certificate service (`tls-acme`) and the Forgejo sync service (`forgejo-sync`) run as root, after the entrypoint removed all loop device nodes and dropped `SYS_ADMIN` and `MKNOD`. The TLS service runs as root so `acme.sh` can bind port 80, write `/etc/smtpd/tls` and restart OpenSMTPD; its state directory `/var/lib/acme` is root-only (mode 700). The Forgejo sync service runs as root to create Maildir folders, write `/etc/smtpd/vusers` and reload OpenSMTPD; it reads `FORGEJO_ADMIN_TOKEN` from its environment. All other services get empty Forgejo admin token variables, and `SMTP_AUTH_USERS` is removed from the environment after the hashed credentials table is written.
-- `/inbox`, `/junk`, and `/sent` list Maildir messages; `/mail/<id>` shows a message (HTML in a sandboxed iframe), marks it read, and supports delete and attachment download; `/compose` sends mail through OpenSMTPD and saves a copy in `.Sent`. The **Junk** folder lists messages that RSPAMD flagged as spam, with a **Move to Inbox** button on each row to rescue a message without opening it. A message in Inbox has **Report spam**, which trains RSPAMD on the message and moves it to `.Junk`. A message in Junk has **Not spam** (trains RSPAMD and moves it to Inbox) and **Move to Inbox** (moves it without training). Moves keep the read and flagged state.
+- `/auth/callback` resolves the mailbox for a Forgejo user from the stable Forgejo user ID in the mailbox owner map (`FORGEJO_MAILBOX_MAP`, default `/var/lib/mailserver/forgejo-mailboxes.json`). It does not derive the mailbox name from the Forgejo login or email address. The mapped mailbox name must be valid (`a-z0-9._-`, starting with a letter or digit, at most 64 characters), must not be reserved by `MAIL_USERS`, must be listed in `/etc/smtpd/vusers`, and must have an existing Maildir folder. Changing the Forgejo login or email keeps the same mailbox. Unmapped Forgejo users, or users whose mapped mailbox is reserved, invalid, not active, or missing its Maildir folder, get a "no mailbox" or sign-in failed message and cannot read or send mail. `/auth/callback` redirects them to `/login?error=no_mailbox` without setting a session cookie. Existing sessions stop working when the mailbox is removed from the active mailbox list, its folder is missing, or the Forgejo user ID no longer owns the mapped mailbox in the owner map. Pre-upgrade sessions without a Forgejo user ID are rejected, so users must sign in again.
+- The webmail runs as the unprivileged `vmail` user with no extra groups. It can access the mail store and update only the three sender-list map files in `/var/lib/rspamd-maps/user/`. It reads the root-owned Forgejo mailbox owner map in `/var/lib/mailserver` but cannot write it. It has no access to `/var/lib/rspamd` (DKIM keys, RSPAMD state and other maps), `/run/rspamd`, TLS keys, SMTP credentials, ACME state or Redis data. At startup the entrypoint runs `assert-webmail-isolation.sh` as `vmail`. It refuses to start the container if `vmail` can read or write these protected paths, can write config directories, or cannot write its sender maps. Redis, RSPAMD and the map updater also run as unprivileged users. Only supervisord, OpenSMTPD, the TLS certificate service (`tls-acme`) and the Forgejo sync service (`forgejo-sync`) run as root, after the entrypoint removed all loop device nodes and dropped `SYS_ADMIN` and `MKNOD`. The TLS service runs as root so `acme.sh` can bind port 80, write `/etc/smtpd/tls` and restart OpenSMTPD; its state directory `/var/lib/acme` is root-only (mode 700). The Forgejo sync service runs as root to create Maildir folders, write `/etc/smtpd/vusers` and reload OpenSMTPD; it reads `FORGEJO_ADMIN_TOKEN` from its environment. All other services get empty Forgejo admin token variables, and `SMTP_AUTH_USERS` is removed from the environment after the hashed credentials table is written.
+- `/inbox`, `/junk`, and `/sent` list Maildir messages; `/mail/<id>` shows a message (HTML in a sandboxed iframe, cleaned by an allowlist sanitizer), marks it read, and supports delete and attachment download; `/compose` sends mail through OpenSMTPD and saves a copy in `.Sent`. The **Junk** folder lists messages that RSPAMD flagged as spam, with a **Move to Inbox** button on each row to rescue a message without opening it. A message in Inbox has **Report spam**, which trains RSPAMD on the message and moves it to `.Junk`. A message in Junk has **Not spam** (trains RSPAMD and moves it to Inbox) and **Move to Inbox** (moves it without training). Moves keep the read and flagged state.
 - `/lists` shows the **Blacklist**, **Greylist**, and **Whitelist** sender lists for your mailbox. Each mailbox has its own lists; changes do not affect other users. You can edit an address, move it to another list, or remove it without opening a message. The **Sender** menu in the message view adds the sender address to one of these lists, or removes it. The menu shows the current list for the sender in your mailbox. Changes apply to future mail from that address.
+- The webmail bounds memory use with `WEBMAIL_MAX_MESSAGE_SIZE` (default `25M`), `WEBMAIL_MAX_ATTACHMENT_SIZE` (default `10M`), `WEBMAIL_MAX_PARTS` (default `200`) and `WEBMAIL_MAX_CONCURRENCY` (default `4`). Messages over the size limit or part limit are skipped in folder lists and return HTTP 413 on the message page or attachment download. Attachments over the attachment limit return HTTP 413. The MIME parser enforces the message size, part count and attachment size limits. It counts parts while it parses and decodes an attachment only when that attachment is downloaded. The concurrency limit caps how many messages and attachments are read or parsed at the same time.
 - Storage usage in the sidebar comes from `statfs` on the mail filesystem.
 
 ### Local development
@@ -483,11 +545,20 @@ npm install
 npm run dev
 ```
 
-Environment variables for the webmail: `ORIGIN`, `FORGEJO_URL`, `FORGEJO_CLIENT_ID`, `FORGEJO_CLIENT_SECRET`, `SESSION_SECRET`, `MAIL_DOMAIN`, `MAIL_USERS` (default `postmaster`, additional static mailboxes that can sign in), `MAIL_VUSERS_FILE` (default `/etc/smtpd/vusers`, the OpenSMTPD mailbox table written by the entrypoint and `forgejo-sync`; static `MAIL_USERS` entries are also accepted, and when the file is absent only `MAIL_USERS` is used), `MAILDIR_ROOT` (default `/var/mail/vmail`), `SMTP_HOST` (default `127.0.0.1`), `SMTP_PORT` (default `10025`), `MAIL_STORAGE_SIZE` (default `5G`), `MAIL_LOW_SPACE_PERCENT` (default `10`, the free-space warning threshold), `SENDER_LISTS_DIR` (default `/var/lib/rspamd-maps/user`, where the webmail writes `user-blacklist.map`, `user-greylist.map`, and `user-whitelist.map` with mailbox-scoped `mailbox|sender` entries), `RSPAMD_URL` (default `http://127.0.0.1:11334`, the RSPAMD controller used for spam and ham training). The `forgejo-sync` service also reads `FORGEJO_ADMIN_TOKEN` (optional), `FORGEJO_SYNC_INTERVAL` (default `300`), `FORGEJO_SYNC_ENABLED`, `MAILDIR_ROOT` and `MAIL_VUSERS_FILE`.
+The browser test loads the message viewer with a local tracking server and checks that remote images stay blocked until **Show remote images** is clicked. Install Chromium once, then run it:
+
+```bash
+cd webmail
+npx playwright install chromium
+npm run test:browser
+```
+
+Environment variables for the webmail: `ORIGIN`, `FORGEJO_URL`, `FORGEJO_CLIENT_ID`, `FORGEJO_CLIENT_SECRET`, `SESSION_SECRET`, `MAIL_DOMAIN`, `MAIL_USERS` (default `postmaster`; static names reserved from Forgejo mapping), `MAIL_VUSERS_FILE` (default `/etc/smtpd/vusers`, the OpenSMTPD mailbox table written by the entrypoint and `forgejo-sync`), `FORGEJO_MAILBOX_MAP` (default `/var/lib/mailserver/forgejo-mailboxes.json`, the owner map written by `forgejo-sync` and read by webmail OAuth), `MAILDIR_ROOT` (default `/var/mail/vmail`), `SMTP_HOST` (default `127.0.0.1`), `SMTP_PORT` (default `10025`), `MAIL_STORAGE_SIZE` (default `5G`), `MAIL_LOW_SPACE_PERCENT` (default `10`, the free-space warning threshold), `WEBMAIL_MAX_MESSAGE_SIZE` (default `25M`), `WEBMAIL_MAX_ATTACHMENT_SIZE` (default `10M`), `WEBMAIL_MAX_PARTS` (default `200`), `WEBMAIL_MAX_CONCURRENCY` (default `4`), `SENDER_LISTS_DIR` (default `/var/lib/rspamd-maps/user`, where the webmail writes `user-blacklist.map`, `user-greylist.map`, and `user-whitelist.map` with mailbox-scoped `mailbox|sender` entries), `RSPAMD_URL` (default `http://127.0.0.1:11334`, the RSPAMD controller used for spam and ham training). The `forgejo-sync` service also reads `FORGEJO_ADMIN_TOKEN` (optional), `FORGEJO_SYNC_INTERVAL` (default `300`), `FORGEJO_SYNC_ENABLED`, `FORGEJO_MAILBOX_MAP`, `MAILDIR_ROOT` and `MAIL_VUSERS_FILE`.
 
 ## DNS and production notes
 
-- Point an `MX` record for `MAIL_DOMAIN` to `MAIL_HOSTNAME`, and an `A`/`AAAA` record for `MAIL_HOSTNAME` to the server.
+- For `nano-cloud.cc`, the container can manage the Cloudflare records automatically; see **Cloudflare DNS automation**. Keep `mail.nano-cloud.cc` DNS-only (Cloudflare proxy off) so SMTP and ACME HTTP-01 work.
+- For another DNS provider, or for manual records: point an `MX` record for `MAIL_DOMAIN` to `MAIL_HOSTNAME`, and an `A`/`AAAA` record for `MAIL_HOSTNAME` to the server.
 - Set `PTR` (reverse DNS) for the server IP to `MAIL_HOSTNAME`.
 - Publish `SPF`, `DKIM` and `DMARC` records for your domain. See **DKIM signing and DNS records** above.
 - Open ports 25, 465, 587 and 3000, plus port 80 for automatic TLS (ACME), which is enabled by default. If you disable ACME and use mounted certificates, port 80 is not required. Alternatively, put a TLS reverse proxy in front of 3000 and set `ORIGIN` to the HTTPS URL.

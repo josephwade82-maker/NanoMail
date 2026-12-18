@@ -1,16 +1,19 @@
 import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
 import {
-  isValidLocalPart,
-  mailDomain,
+  forgejoMailboxMapFile,
+  staticMailboxLocals,
   forgejoUrl,
   forgejoClientId,
   forgejoClientSecret,
   origin
 } from './config';
+import { parseMailboxOwners, resolveOwnedMailbox } from './forgejoMailboxMap.mjs';
 
 const FETCH_TIMEOUT_MS = 10_000;
 
 export interface ForgejoUser {
+  id?: number | string;
   login: string;
   email?: string;
   full_name?: string;
@@ -91,16 +94,36 @@ export async function fetchForgejoUser(token: string): Promise<ForgejoUser> {
   return user;
 }
 
-export function deriveLocalPart(user: ForgejoUser): string {
-  const domain = mailDomain();
-  const email = (user.email || '').trim().toLowerCase();
-  let local = user.login.trim().toLowerCase();
-  if (email.includes('@')) {
-    const [prefix, host] = email.split('@');
-    if (host === domain && prefix) local = prefix;
+async function readMailboxOwners(): Promise<Record<string, string> | null> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(forgejoMailboxMapFile(), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
   }
-  if (!isValidLocalPart(local)) {
-    throw new Error('The Forgejo account does not map to a valid mailbox name');
+  return parseMailboxOwners(raw);
+}
+
+export async function lookupMailboxForUser(user: ForgejoUser): Promise<string | null> {
+  const owners = await readMailboxOwners();
+  if (!owners) return null;
+  const result = resolveOwnedMailbox(user.id, owners, staticMailboxLocals());
+  if (!result.local) {
+    console.warn(
+      `[auth] Mailbox access rejected for Forgejo user ${JSON.stringify(user.login)}: ${result.error}`
+    );
+    return null;
   }
-  return local;
+  return result.local;
+}
+
+export async function isMailboxOwnedByUser(
+  forgejoUserId: string,
+  local: string
+): Promise<boolean> {
+  const owners = await readMailboxOwners();
+  if (!owners) return false;
+  const result = resolveOwnedMailbox(forgejoUserId, owners, staticMailboxLocals());
+  return result.local === local;
 }

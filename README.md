@@ -11,7 +11,8 @@ Self-hosted mail server on Alpine Linux.
 
 ```
 Dockerfile                  Alpine image: OpenSMTPD + RSPAMD + Redis + Node webmail
-docker-compose.yml          Ports, volumes, environment
+docker-compose.yml          Ports, volumes, environment (prebuilt image; used by Portainer)
+docker-compose.override.yml Local image build, loaded automatically by Docker Compose
 docker/entrypoint.sh        Creates the 5 GB mail filesystem, tables, temporary TLS fallback, RSPAMD dirs
 docker/smtpd.conf           OpenSMTPD template (MX, submission, RSPAMD filter, Maildir)
 docker/supervisord.conf     Runs Redis, RSPAMD, OpenSMTPD, TLS manager, Forgejo sync, updater and webmail
@@ -48,6 +49,37 @@ The webmail UI is at `http://localhost:3000` (or your `ORIGIN`).
 Automatic Let's Encrypt issuance is enabled by default. It replaces the temporary self-signed fallback once `MAIL_HOSTNAME` resolves to this server and port 80 is reachable (see **Automatic TLS certificates (ACME)**). Mounted certificates in `/etc/smtpd/tls` are kept as they are.
 
 > The container does not run with `privileged: true`. It gets only `CAP_SYS_ADMIN` for the loop mount, allows only the loop-control device (`10:237`) and loop block devices (major `7`) through the device cgroup, and sets `apparmor=unconfined` because Docker's default AppArmor profile blocks `mount` on AppArmor hosts (this option is a no-op on other hosts). The entrypoint creates the `/dev/loop*` nodes, removes them after mount, and drops `SYS_ADMIN` and `MKNOD` from the capability bounding set before it starts supervisord. The host kernel must support loop devices (`modprobe loop` if needed). Without loop mounts, change the entrypoint to use a plain directory and remove the `cap_add`, `security_opt` and `device_cgroup_rules` options.
+
+## Portainer
+
+Portainer cannot reliably build an image from a Git stack. Use `docker-compose.yml` for Portainer. It runs a prebuilt image and has no `build` step. The local build is in `docker-compose.override.yml`, which Docker Compose loads only for local CLI commands, not in Portainer.
+
+1. Make the image available on the Docker host that Portainer manages:
+   - Build it on that host:
+
+     ```bash
+     docker build -t nanomail:local .
+     ```
+
+     Run the command from a checkout of this repository on the Docker host. If Portainer manages a remote Docker host, build the image there or push it to a registry instead.
+   - Or use the image published by CI for `linux/amd64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On another architecture, build the image on that host.
+
+2. In Portainer, open **Stacks → Add stack**:
+   - For **Git repository**, select the repository and branch and keep **Compose path** as `docker-compose.yml`.
+   - Alternatively, use **Web editor** or **Upload** with `docker-compose.yml`.
+   - Use a **Docker Standalone** environment. Docker Swarm does not support `device_cgroup_rules`. An administrator must deploy the stack because it adds `SYS_ADMIN`, `apparmor=unconfined` and loop device rules.
+
+3. Set the environment variables. Copy `.env.example` to a local file, edit it, and use **Load variables from .env file** in Portainer, or enter the variables one by one. Set at least `MAIL_DOMAIN`, `MAIL_HOSTNAME`, `ORIGIN`, `SESSION_SECRET`, and the Forgejo OAuth values. Portainer does not read an ignored `.env` file from Git. Set `NANOMAIL_IMAGE` when you use a registry image.
+
+4. Deploy the stack. Portainer shows the container health, logs and console. If you use the default ports, open `http://<host>:3000` (or your `ORIGIN`). To change a host port, set `NANOMAIL_PUBLISH_SMTP`, `NANOMAIL_PUBLISH_HTTP`, `NANOMAIL_PUBLISH_SMTPS`, `NANOMAIL_PUBLISH_SUBMISSION` or `NANOMAIL_PUBLISH_WEBMAIL` to another mapping, for example `NANOMAIL_PUBLISH_WEBMAIL=127.0.0.1:3000:3000`.
+
+Notes:
+
+- The host kernel must support loop devices (`modprobe loop` if needed).
+- To update a locally built image, run `docker build -t nanomail:local .` on the Docker host and redeploy the stack in Portainer. Turn off **Re-pull image** for a local-only image. For a registry image, enable **Re-pull image** during stack updates.
+- Keep the stack volumes when you remove or recreate the stack. They hold mail, DKIM keys, certificates, Redis data and sender maps.
+- From the Portainer console or Docker host, back up and restore with `docker exec -i nanomail /usr/local/bin/backup-restore.sh backup - > nanomail-backup.tar.gz` and `docker exec -i nanomail /usr/local/bin/backup-restore.sh restore - < nanomail-backup.tar.gz`. Replace `nanomail` if you changed `NANOMAIL_CONTAINER_NAME`.
+- Local `docker compose` commands in this README still use the build override from the repository root.
 
 ## Forgejo mailbox provisioning
 

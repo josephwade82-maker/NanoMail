@@ -94,7 +94,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "== Building $image"
-compose build
+docker build --tag "$image" "$REPO_ROOT"
 
 echo "== Starting Compose project $project"
 compose up --detach

@@ -1,9 +1,10 @@
+# Shared Docker Compose stack. It runs a prebuilt image and has no build step,
+# so Portainer can deploy it from Git. For local builds, Docker Compose loads
+# docker-compose.override.yml automatically.
+
 services:
   mailserver:
-    build: .
-    # Defaults keep the standard setup. The smoke test overrides these values
-    # to use an isolated image, container and random loopback host ports.
-    image: ${NANOMAIL_IMAGE:-nanomail:latest}
+    image: ${NANOMAIL_IMAGE:-nanomail:local}
     container_name: ${NANOMAIL_CONTAINER_NAME:-nanomail}
     hostname: ${MAIL_HOSTNAME:-mail.example.com}
     restart: unless-stopped
@@ -16,7 +17,7 @@ services:
     security_opt:
       - apparmor=unconfined
     # Allow only loop-control (char 10:237) and loop block devices (major 7).
-    # The entrypoint creates their /dev nodes and removes them after the mount.
+    # The entrypoint creates the /dev nodes and removes them after the mount.
     device_cgroup_rules:
       - "c 10:237 rwm"
       - "b 7:* rmw"

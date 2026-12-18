@@ -1,0 +1,6 @@
+# Local image build. Docker Compose loads this file automatically when no -f
+# option is given. Portainer reads docker-compose.yml only.
+
+services:
+  mailserver:
+    build: .

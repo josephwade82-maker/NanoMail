@@ -1,0 +1,458 @@
+# NanoMail
+
+Self-hosted mail server on Alpine Linux.
+
+- **OpenSMTPD** handles mail transport (SMTP), mail delivery (Maildir) and authenticated submission.
+- **RSPAMD** filters inbound mail: greylisting, DNS blocklists (RBL) and auto-updated blacklist/whitelist maps.
+- **5 GB** dedicated ext4 filesystem for mail storage (`mail.img`, mounted at `/var/mail`).
+- **SvelteKit** webmail client with a login page that uses **Forgejo OAuth2**.
+
+## Layout
+
+```
+Dockerfile                  Alpine image: OpenSMTPD + RSPAMD + Redis + Node webmail
+docker-compose.yml          Ports, volumes, environment
+docker/entrypoint.sh        Creates the 5 GB mail filesystem, tables, temporary TLS fallback, RSPAMD dirs
+docker/smtpd.conf           OpenSMTPD template (MX, submission, RSPAMD filter, Maildir)
+docker/supervisord.conf     Runs Redis, RSPAMD, OpenSMTPD, TLS manager, Forgejo sync, updater and webmail
+docker/tls-acme.sh          Issues and renews the OpenSMTPD TLS certificate with acme.sh
+docker/forgejo-sync.mjs     Provisions and removes mailboxes to follow active Forgejo users
+docker/rspamd/local.d/      RSPAMD settings: RBL, greylist, multimap, DKIM signing, Redis, logging
+docker/rspamd-update.sh     Refreshes blacklist/whitelist maps on a timer
+docker/storage-watch.sh     Logs a warning when free space on the mail filesystem is low
+docker/assert-webmail-isolation.sh  Startup check for webmail file permissions
+scripts/backup-restore.sh  Backs up and restores mail files, DKIM keys and sender maps
+scripts/smoke-test.sh      Builds and runs an isolated Compose stack and runs all smoke checks
+scripts/e2e-test.sh        Alias for smoke-test.sh
+scripts/integration-test.sh Mail-server integration checks for a running Compose stack
+webmail/                    SvelteKit webmail app (adapter-node)
+```
+
+## Quick start
+
+1. Copy `.env.example` to `.env` and fill in the values.
+2. Create a Forgejo OAuth2 application (user **Settings → Applications → Create OAuth2 Application**):
+   - Redirect URI: `<ORIGIN>/auth/callback` (for example `http://localhost:3000/auth/callback`)
+   - Copy the Client ID and Client Secret into `.env`.
+3. Generate a session secret: `openssl rand -hex 32`.
+4. Optional: provision mailboxes from Forgejo. Create a Forgejo site administrator access token with the `read:admin` scope and set `FORGEJO_ADMIN_TOKEN` in `.env` (see **Forgejo mailbox provisioning**). `MAIL_USERS` (default `postmaster`) lists extra static mailboxes that are always provisioned. Each mailbox name becomes `name@MAIL_DOMAIN`. Without `FORGEJO_ADMIN_TOKEN`, only the static `MAIL_USERS` mailboxes exist. The webmail accepts sign-in only for an active mailbox with an existing Maildir folder, so a Forgejo account without one is refused and cannot use an old or stray mail folder.
+5. Start the stack:
+
+```bash
+docker compose up -d --build
+```
+
+The webmail UI is at `http://localhost:3000` (or your `ORIGIN`).
+
+Automatic Let's Encrypt issuance is enabled by default. It replaces the temporary self-signed fallback once `MAIL_HOSTNAME` resolves to this server and port 80 is reachable (see **Automatic TLS certificates (ACME)**). Mounted certificates in `/etc/smtpd/tls` are kept as they are.
+
+> The container does not run with `privileged: true`. It gets only `CAP_SYS_ADMIN` for the loop mount, allows only the loop-control device (`10:237`) and loop block devices (major `7`) through the device cgroup, and sets `apparmor=unconfined` because Docker's default AppArmor profile blocks `mount` on AppArmor hosts (this option is a no-op on other hosts). The entrypoint creates the `/dev/loop*` nodes, removes them after mount, and drops `SYS_ADMIN` and `MKNOD` from the capability bounding set before it starts supervisord. The host kernel must support loop devices (`modprobe loop` if needed). Without loop mounts, change the entrypoint to use a plain directory and remove the `cap_add`, `security_opt` and `device_cgroup_rules` options.
+
+## Forgejo mailbox provisioning
+
+The optional `forgejo-sync` service (run by supervisord) makes mailboxes follow Forgejo users. It polls the Forgejo admin API (`GET <FORGEJO_URL>/api/v1/admin/users`) and creates a mailbox for each active Forgejo user.
+
+### Setup
+
+Create an access token while signed in to Forgejo as a site administrator (**Settings → Applications → Access Tokens**, or **Manage Access Tokens** in newer versions) and select the `read:admin` scope. Set the values in `.env`:
+
+```dotenv
+FORGEJO_URL=https://git.example.com
+FORGEJO_ADMIN_TOKEN=replace-with-admin-token
+# Optional: seconds between sync runs (default 300)
+FORGEJO_SYNC_INTERVAL=300
+```
+
+`FORGEJO_URL` is shared with webmail OAuth. Provisioning is disabled when `FORGEJO_ADMIN_TOKEN` is empty, so a manual setup with only `MAIL_USERS` continues to work. The token owner must be a Forgejo site administrator. Set `FORGEJO_SYNC_ENABLED=false` to disable provisioning even when a token is set.
+
+### Mailbox names and behavior
+
+- The mailbox name is derived exactly like the webmail OAuth mapping: when the Forgejo email uses `MAIL_DOMAIN`, the email prefix is used; otherwise the Forgejo login is used, lowercased. The result must match `^[a-z0-9][a-z0-9._-]{0,63}$`. Invalid names are logged and skipped. If two active Forgejo users map to the same mailbox name, that name is skipped and logged.
+- Only active users are provisioned: users with `active: false`, `is_active: false` or `prohibit_login: true` are skipped. Deleted, disabled and login-prohibited Forgejo users are removed from `/etc/smtpd/vusers`, so new SMTP delivery and webmail sessions stop working for them. Their Maildir folder stays on disk, so their mail returns if the account is enabled again.
+- On each run, all Forgejo pages are fetched before any change is applied. If the API request fails (network error, HTTP error, bad token), the previous `/etc/smtpd/vusers` and mailboxes remain unchanged and the service tries again at the next interval.
+- Missing Maildir folders (inbox, `.Sent`, `.Junk`, each with `tmp`, `new`, `cur`) are created and owned by `vmail:vmail`. `/etc/smtpd/vusers` is written atomically with mode `644` and contains the active Forgejo mailboxes plus the static `MAIL_USERS` list.
+- When the mailbox list changes, the service reloads OpenSMTPD with `smtpctl update table vusers` (no SMTP restart). If that fails, it falls back to `supervisorctl restart smtpd`. A failed reload is retried on the next sync.
+- `MAIL_USERS` (default `postmaster`) lists additional static mailboxes that are always provisioned, such as a postmaster account that is not in Forgejo. Do not list a Forgejo user in `MAIL_USERS` if their mailbox should follow their Forgejo status, because static entries stay active when the Forgejo user is disabled or removed.
+- The webmail accepts a Forgejo sign-in only when the derived mailbox name is in `/etc/smtpd/vusers` (or static `MAIL_USERS`) and its Maildir folder exists. Otherwise `/auth/callback` redirects to `/login?error=no_mailbox` without setting a session cookie. Existing sessions are also rejected after the mailbox is removed or its folder disappears.
+
+Check the service log:
+
+```bash
+docker compose logs -f mailserver | grep forgejo-sync
+```
+
+To run one sync by hand inside the container:
+
+```bash
+docker compose exec mailserver node /usr/local/bin/forgejo-sync.mjs --once
+```
+
+## Ports
+
+| Port | Service |
+| --- | --- |
+| 25 | SMTP inbound (MX), filtered by RSPAMD |
+| 80 | HTTP-01 challenge for automatic TLS certificates (enabled by default) |
+| 587 | SMTP submission, STARTTLS required, password auth |
+| 465 | SMTPS submission, password auth |
+| 3000 | Svelte webmail UI |
+
+Port 10025 (loopback only) is the internal relay the webmail uses to send mail through OpenSMTPD.
+
+## Automatic TLS certificates (ACME)
+
+The container issues and renews a trusted Let's Encrypt certificate for `MAIL_HOSTNAME` with `acme.sh` (Alpine package) using the ACME HTTP-01 challenge. Automatic issuance and renewal is **enabled by default**, so a fresh container does not stay on a self-signed certificate. On first start, the entrypoint creates a temporary self-signed certificate so OpenSMTPD can start immediately. The `tls-acme` service then replaces it with the ACME certificate.
+
+Existing certificates take precedence. If `/etc/smtpd/tls/fullchain.pem` and `/etc/smtpd/tls/key.pem` already exist and were not generated by the entrypoint or installed by ACME (for example, mounted certificates), the entrypoint keeps them and `tls-acme` does not replace them. Set `ACME_ENABLED=false` to turn automatic certificates off.
+
+### Requirements
+
+- `MAIL_HOSTNAME` must be a public DNS name whose `A` and/or `AAAA` record points to this server. If you publish an `AAAA` record, port 80 must be reachable over IPv6 too.
+- The host must accept TCP connections on port 80 from the internet. `docker-compose.yml` publishes `80:80` for the challenge. Stop any other web server on host port 80, or use mounted certificates instead. If you disable ACME or use mounted certificates, you can remove the `80:80` mapping.
+- An email address for the ACME account is optional. If you set one, Let's Encrypt can send expiry notices.
+
+### Configure automatic certificates
+
+1. Set your real `MAIL_DOMAIN` and `MAIL_HOSTNAME` in `.env` (for example `MAIL_DOMAIN=example.com` and `MAIL_HOSTNAME=mail.example.com`).
+2. The defaults in `.env.example` enable ACME. Adjust the values if needed:
+
+```dotenv
+ACME_ENABLED=true
+ACME_EMAIL=admin@example.com
+# Optional: Let's Encrypt production is the default
+ACME_SERVER=letsencrypt
+# Optional: seconds between renewal checks (default 43200 = 12 hours, minimum 60)
+ACME_CHECK_INTERVAL=43200
+```
+
+`ACME_SERVER` accepts `letsencrypt` (default), `letsencrypt_test` (Let's Encrypt staging), or a full ACME directory URL. `ACME_ENABLED` defaults to `true` even when the variable is not set.
+
+3. Start or restart the stack:
+
+```bash
+docker compose up -d --build
+```
+
+On start the entrypoint keeps any existing certificate that is mounted or managed, or creates the temporary self-signed fallback so OpenSMTPD can start immediately. For the fallback, the `tls-acme` service registers the ACME account, requests a certificate with the HTTP-01 standalone challenge on port 80, installs `/etc/smtpd/tls/fullchain.pem` and `/etc/smtpd/tls/key.pem`, and restarts OpenSMTPD. If issuance fails (DNS not ready, port 80 blocked, rate limit), the fallback stays active and the service retries every 5 minutes (or `ACME_CHECK_INTERVAL` if that is shorter).
+
+4. Watch the log:
+
+```bash
+docker compose logs -f mailserver | grep tls-acme
+```
+
+5. Check the installed certificate:
+
+```bash
+docker compose exec mailserver openssl x509 -in /etc/smtpd/tls/fullchain.pem -noout -issuer -subject -dates
+openssl s_client -connect mail.example.com:465 -servername mail.example.com </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates
+```
+
+With `ACME_SERVER=letsencrypt` the issuer is Let's Encrypt. A staging certificate has a test issuer and is not trusted by clients.
+
+### Renewal
+
+`tls-acme` runs under supervisord and checks for renewal every `ACME_CHECK_INTERVAL` seconds (default 12 hours). When the certificate is due, `acme.sh --cron` renews it, copies the new certificate and key into `/etc/smtpd/tls`, fixes the key permissions, and runs the `tls-acme.sh reload` hook. The hook validates the certificate/key pair and restarts OpenSMTPD with `supervisorctl restart smtpd`, because OpenSMTPD has no live certificate reload. The restart causes a short connection interruption.
+
+State is kept in two Docker volumes: `acmedata` (`/var/lib/acme`, root-only) holds the `acme.sh` account and certificate state, and `certs` (`/etc/smtpd/tls`) holds the deployed files. Keep both volumes across container upgrades. If `acmedata` is lost, a new account and certificate are created; Let's Encrypt rate limits apply.
+
+To test with Let's Encrypt staging, set `ACME_SERVER=letsencrypt_test` and restart the container. Staging certificates are not trusted, so clients will warn while one is installed. After the test, set `ACME_SERVER=letsencrypt` and restart again. The service sees that the saved server changed, replaces the staging certificate once with a production certificate, and keeps the new server for renewals.
+
+To use manual or mounted certificates, set `ACME_ENABLED=false`, place your certificate chain at `/etc/smtpd/tls/fullchain.pem` and private key at `/etc/smtpd/tls/key.pem` (for example over the `certs` volume), and restart the container. The entrypoint keeps existing files and fixes key permissions when the files are writable. Even with ACME enabled, a certificate that NanoMail did not generate or install is kept and is not overwritten; remove both files and restart to let ACME take over again. This includes an unmarked self-signed certificate left in the `certs` volume by an older NanoMail version: remove `/etc/smtpd/tls/fullchain.pem` and `/etc/smtpd/tls/key.pem` once and restart, and the entrypoint will create a fresh fallback that ACME replaces. To return to the self-signed fallback, disable ACME, remove both files and restart the container.
+
+## Mail storage (5 GB)
+
+On first start the entrypoint creates `/var/lib/mailserver/mail.img` with size `MAIL_STORAGE_SIZE` (default `5G`), formats it as ext4 and mounts it at `/var/mail`. The image lives on the `mailstore` Docker volume, so mail survives restarts. The filesystem cannot grow past 5 GB. The webmail sidebar shows used and total space.
+
+When free space is low, the webmail sidebar shows a warning and the `storage-watch` service writes a warning to the container logs. By default it warns when free space is at or below 10% (`MAIL_LOW_SPACE_PERCENT=10`, about 500 MB on a 5 GB image) and checks every 5 minutes (`MAIL_SPACE_CHECK_INTERVAL=300`). Low space does not mark the container unhealthy.
+
+Mail is stored in Maildir format:
+
+```
+/var/mail/vmail/<user>/{tmp,new,cur}         Inbox
+/var/mail/vmail/<user>/.Junk/{tmp,new,cur}   Junk (RSPAMD-flagged spam)
+/var/mail/vmail/<user>/.Sent/{tmp,new,cur}   Sent
+```
+
+## Backup and restore
+
+The backup script saves three data sets in one gzip-compressed tar archive:
+
+- the mail filesystem (`/var/mail/vmail`), with all mailboxes and folders;
+- the DKIM keys and DNS record files (`/var/lib/rspamd/dkim`);
+- the sender maps (`/var/lib/rspamd-maps`, including the user lists from the webmail).
+
+Redis data (greylist state and Bayes training), TLS certificates, SMTP credentials and configuration are not in the archive. The archive contains private keys and mail, so keep it private and store it in a safe place.
+
+Rebuild or start the stack first so the container has the current image and script. Back up while the stack is running:
+
+```bash
+# Creates nanomail-backup-<timestamp>.tar.gz in the current directory
+./scripts/backup-restore.sh backup
+
+# Writes to a chosen file
+./scripts/backup-restore.sh backup /path/to/nanomail-backup.tar.gz
+
+# Streams the archive to stdout
+./scripts/backup-restore.sh backup - > nanomail-backup.tar.gz
+```
+
+Restore from an archive:
+
+```bash
+./scripts/backup-restore.sh restore /path/to/nanomail-backup.tar.gz
+
+# Read from stdin
+./scripts/backup-restore.sh restore - < nanomail-backup.tar.gz
+```
+
+The restore command checks the archive paths first, then stops OpenSMTPD, webmail, Forgejo sync, RSPAMD and the map updater. It replaces `/var/mail/vmail`, `/var/lib/rspamd/dkim` and `/var/lib/rspamd-maps`, restores their owners and permissions, and starts the services again. Restore overwrites the current mail files, DKIM keys and sender maps. To restore only mail, or only one of the other data sets, extract the archive manually with `tar` from the repository root; the archive stores paths relative to `/` (for example `var/mail/vmail/<user>/...`).
+
+The script is also installed in the container as `/usr/local/bin/backup-restore.sh`. `docker compose exec mailserver /usr/local/bin/backup-restore.sh --help` shows the options for container-local use.
+
+## OpenSMTPD
+
+- Virtual domains come from `MAIL_DOMAIN`; virtual users come from `MAIL_USERS` and active Forgejo users provisioned by `forgejo-sync` (`/etc/smtpd/vusers`).
+- Inbound mail for `user@MAIL_DOMAIN` is delivered to `/var/mail/vmail/<user>` as user `vmail`.
+- The inbound action uses OpenSMTPD's `junk` argument (`maildir "..." junk`). Messages with an `X-Spam: yes` header go to `/var/mail/vmail/<user>/.Junk` instead of the inbox.
+- Port 587/465 authenticate against `/etc/smtpd/creds`, generated from `SMTP_AUTH_USERS` (`address:password,...`) with SHA-512 crypt hashes.
+- TLS uses `/etc/smtpd/tls/fullchain.pem` and `key.pem`. Automatic ACME issuance is enabled by default and replaces the temporary self-signed fallback; see **Automatic TLS certificates (ACME)**. Mounted or existing certificates in `/etc/smtpd/tls` take precedence and are kept unchanged. Set `ACME_ENABLED=false` to disable automatic issuance.
+- The inbound RSPAMD filter is attached to the port 25 listener: `filter "rspamd" proc-exec "/usr/lib/opensmtpd/filter-rspamd"`. Ports 587, 465 and the webmail relay 10025 use `rspamd-outgoing` for DKIM signing only (see **DKIM signing and DNS records**).
+
+## RSPAMD
+
+Configuration lives in `docker/rspamd/local.d/` and is copied to `/etc/rspamd/local.d/`.
+
+- **Greylisting** (`greylist.conf`): enabled, stored in local Redis (`127.0.0.1:6379`). Records expire automatically after 24 hours; new senders are asked to retry after 5 minutes.
+- **RBL / DNS blocklists** (`rbl.conf`, `rbl_group.conf`): RSPAMD's built-in RBL set (Spamhaus, Mailspike, ...) stays active. Extra blocklists `bl.spamcop.net` and `b.barracudacentral.org` are added with score `+2.5` each. RSPAMD's own RBL/SURBL maps from `maps.rspamd.com` refresh over HTTP automatically.
+- **Blacklist / whitelist** (`multimap.conf`): sender-domain maps at `/var/lib/rspamd-maps/blacklist.map` and `whitelist.map`. A blacklisted sender domain adds score `+8`, a whitelisted one `-8`.
+- **Sender lists from the webmail** (`multimap.conf`): the **Sender** menu in the message view adds the sender address to one of three maps in `/var/lib/rspamd-maps/user/` (on the `rspamdmaps` volume, which is mounted outside RSPAMD's state directory). This directory is owned by `vmail` and group `rspamd` (mode `2750`), so the webmail can update these files and RSPAMD can read them. Each map holds full email addresses, one per line, and matches the `From` header:
+  - `user-blacklist.map`: adds score `+8`. The message gets `X-Spam: yes` and goes to Junk.
+  - `user-greylist.map`: adds score `4.5`. This reaches the greylist action threshold (4) and stays below the add-header threshold (6), so the greylist module delays the first contact and accepts the message when the sender retries. Other spam checks can still push the score to Junk or reject.
+  - `user-whitelist.map`: subtracts score `8`, like the domain whitelist. All spam checks still run, so a spoofed sender address cannot skip them, and strong spam signals can still send the message to Junk or reject it.
+  - An address is on only one list at a time. The webmail rewrites the map files atomically and RSPAMD reloads them when they change.
+- **Bayes learning**: the default RSPAMD `bayes` classifier uses the local Redis on the `rspamddb` volume. In the message view, **Report spam** in Inbox trains the raw message as spam and moves it to `.Junk`; **Not spam** in Junk trains it as ham and moves it to Inbox. The webmail sends the raw Maildir message to RSPAMD's loopback controller (`/learnspam` or `/learnham` on `127.0.0.1:11334`) with `Learn-Type: bulk`. If training fails, the message stays in its folder. A message already learned in the same class (HTTP 208) or skipped by RSPAMD for too few tokens (HTTP 204) is accepted, so the message still moves and a retry after a move error is safe. RSPAMD's default `min_learns = 200` starts Bayes scoring after at least 200 spam learns and 200 ham learns. **Move to Inbox** moves a message without training.
+- **Automatic updates** (`rspamd-update.sh`): runs at start and every `RSPAMD_UPDATE_INTERVAL` seconds (default 6 hours). It downloads the URLs in `RSPAMD_BLACKLIST_URLS` and `RSPAMD_WHITELIST_URLS` (comma-separated, plain text, one domain per line), checks size, replaces the map atomically, and RSPAMD reloads the changed map. If a download fails, the previous map is kept.
+- **Junk routing**: on inbound mail, RSPAMD's `add header` action (default score 6 to 15) makes `filter-rspamd` add `X-Spam: yes`. OpenSMTPD's `junk` delivery then files the message into the user's `.Junk` folder. Messages at or above the reject threshold (default 15) are rejected during SMTP and never reach the mailbox.
+- **DKIM signing** (`dkim_signing.conf`, `settings.conf`): signs outgoing mail with selector `mail` and a 2048-bit RSA key. See the next section.
+- RSPAMD logs go to the container console. The controller worker listens on `127.0.0.1:11334` only. See **Reading RSPAMD logs** below.
+
+### Reading RSPAMD logs
+
+RSPAMD logs to the container console, not to a file in the container. All service logs (RSPAMD, OpenSMTPD, Redis, the updater, the TLS manager, the Forgejo sync service and the webmail) go to the same Docker log stream.
+
+```bash
+docker compose logs -f mailserver
+docker compose logs mailserver | grep rspamd_task_write_log | tail -20
+docker compose logs mailserver | grep -E 'NANOMAIL_|DKIM_SIGNED' | tail -20
+docker compose logs mailserver | grep -iE 'error|cannot|failed' | tail -20
+```
+
+`rspamd_task_write_log` prints one line for each checked message. Look at these fields:
+
+- `ip` and `from`: the sender IP address and envelope sender.
+- `(default: ... (action): [score/threshold] [symbols])`: the action and score. `no action` delivers to Inbox, `add header` adds `X-Spam: yes` and delivers to Junk, `soft reject` is the greylist `451` reply, and `reject` refuses the message during SMTP.
+- Each symbol has its score in parentheses, for example `NANOMAIL_USER_BLACKLIST(8.00)`, `NANOMAIL_USER_GREYLIST(4.50)`, `NANOMAIL_USER_WHITELIST(-8.00)`, `NANOMAIL_RBL_SPAMCOP(2.50)` or `DKIM_SIGNED(0.00)`.
+- `settings_id: outgoing` marks mail from the webmail or ports 587/465 (DKIM signing only).
+
+Example line from a greylisted sender:
+
+```
+... rspamd_task_write_log: id: <...>, ip: 203.0.113.2, from: <grey@slow.example>, (default: F (soft reject): [8.50/15.00] [NANOMAIL_USER_GREYLIST(4.50){grey@slow.example;}, ..., GREYLIST(0.00){greylisted;...}])
+```
+
+Log lines also show startup errors, map reloads (`rspamd_map_file_read_callback`), DKIM key errors and Redis errors. To check the RSPAMD configuration inside the container:
+
+```bash
+docker compose exec mailserver rspamadm configtest
+```
+
+## Health check
+
+The container health check (`HEALTHCHECK` in the `Dockerfile`) runs `wget -q -O /dev/null http://127.0.0.1:3000/healthz` every 30 seconds. This checks the webmail itself: if the webmail process is down, `wget` fails and the container becomes unhealthy. The `/healthz` endpoint in the webmail returns `200` with `{"status":"ok"}` when all checks pass, and `503` with the failed checks when one fails:
+
+- webmail: `GET http://127.0.0.1:3000/login` returns `200` with the sign-in page.
+- mail storage: the mail directory (`MAILDIR_ROOT`, default `/var/mail/vmail`) exists.
+- Redis: `PING` on `127.0.0.1:6379` returns `PONG`.
+- RSPAMD: `GET http://127.0.0.1:11334/ping` returns `pong`.
+- OpenSMTPD: the local relay on `127.0.0.1:10025` answers with an SMTP `220` banner.
+
+The first start has a 60-second grace period. Check the status with:
+
+```bash
+docker inspect --format '{{.State.Health.Status}}' nanomail
+```
+
+Or run the check by hand:
+
+```bash
+docker compose exec mailserver wget -qO- http://127.0.0.1:3000/healthz
+```
+
+To see the failed checks as JSON, call the published port from the host:
+
+```bash
+curl -s http://localhost:3000/healthz
+```
+
+## Smoke test
+
+Run the smoke test on a host with Docker Engine and the Docker Compose v2 plugin. From the repository root:
+
+```bash
+./scripts/smoke-test.sh
+```
+
+The script builds the image from the current checkout and starts the Compose stack as an isolated project. It uses a unique image, container, network and volumes. It does not read `.env` or touch a running Compose stack, and it binds the stack's ports to random loopback ports so fixed host ports are not needed. The host must support loop devices (`modprobe loop` if needed), like the normal Compose stack.
+
+It waits for the container health endpoint, then runs the checks inside the `mailserver` container:
+
+- The `/healthz` endpoint returns `200` with webmail, maildir, Redis, RSPAMD and OpenSMTPD all ok.
+- A normal inbound message is delivered to Inbox without `X-Spam: yes` and is not in Junk.
+- A blacklisted sender gets `X-Spam: yes` and is delivered to `.Junk`, not Inbox.
+- Spam scores from the sender lists are correct: blacklist `+8`, whitelist `-8` and greylist `4.5`; a whitelisted sender stays in Inbox.
+- Greylisting delays the first contact from a new external sender and accepts the retry after the timeout.
+- Mail sent through the internal relay gets a `DKIM-Signature` for `MAIL_DOMAIN` (selector `mail`, `rsa-sha256`), and the signature verifies against `dkim-value.txt`.
+
+The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack, its volumes and the test image. `./scripts/e2e-test.sh` is kept as an alias for the same script.
+
+## Integration tests
+
+To test a running Compose stack, build and start the stack from the current checkout, then run the script from the repository root:
+
+```bash
+docker compose up -d --build
+./scripts/integration-test.sh
+```
+
+The script runs inside the `mailserver` container and exits non-zero when a check fails. It runs the same checks as the smoke test: health endpoint, normal Inbox delivery, Junk routing, sender lists, greylisting and DKIM signing.
+
+The script uses the first local address in `/etc/smtpd/vusers` (or `NANOMAIL_TEST_RECIPIENT`) and cleans up its temporary sender-list entries, test messages and Redis greylist records when it finishes. It simulates an external sender IP through RSPAMD's `/checkv2` API for the greylisting check, because container network addresses are private and RSPAMD skips greylisting for local networks.
+
+## DKIM signing and DNS records
+
+Outgoing mail is signed by RSPAMD with DKIM:
+
+- The webmail relay (port 10025) and authenticated submission (ports 587 and 465) use the `rspamd-outgoing` filter (`filter-rspamd -settings-id outgoing`). The `outgoing` profile in `local.d/settings.conf` runs only the DKIM group, so inbound spam checks do not apply to your own users.
+- `local.d/dkim_signing.conf` signs with selector `mail`, RSA 2048-bit, `rsa-sha256` (relaxed/relaxed), using the `From` header domain.
+- On first start the entrypoint creates `/var/lib/rspamd/dkim/<MAIL_DOMAIN>.mail.key` on the `dkimkeys` volume and writes the DNS record files next to it. Inbound mail is not signed.
+
+### Publish the DKIM record
+
+Show the generated record:
+
+```bash
+docker compose exec mailserver cat /var/lib/rspamd/dkim/dns-record.txt
+```
+
+It looks like this (the key is split into 255-character strings):
+
+```
+mail._domainkey.example.com. IN TXT "v=DKIM1; k=rsa; p=MIIBIjAN..." "1qOjRErt..."
+```
+
+Add a `TXT` record at `mail._domainkey.<MAIL_DOMAIN>` with that value. If your DNS panel wants one single value without quotes, use:
+
+```bash
+docker compose exec mailserver cat /var/lib/rspamd/dkim/dkim-value.txt
+```
+
+That prints `v=DKIM1; k=rsa; p=...` as one line.
+
+### Other DNS records
+
+Replace `example.com` with `MAIL_DOMAIN` and `mail.example.com` with `MAIL_HOSTNAME`.
+
+| Name | Type | Value |
+| --- | --- | --- |
+| `example.com` | MX | `10 mail.example.com.` |
+| `mail.example.com` | A / AAAA | server IPv4 / IPv6 address |
+| `mail._domainkey.example.com` | TXT | DKIM record from above |
+| `example.com` | TXT (SPF) | `v=spf1 mx -all` |
+| `_dmarc.example.com` | TXT (DMARC) | `v=DMARC1; p=quarantine; rua=mailto:postmaster@example.com` |
+
+Start DMARC with `p=none` while you check reports, then move to `p=quarantine` or `p=reject`. Set the reverse DNS (`PTR`) of the server IP to `mail.example.com`.
+
+### Verify DKIM signing
+
+1. Check that the container has the signing key:
+
+```bash
+docker compose exec mailserver ls -l /var/lib/rspamd/dkim/
+```
+
+This shows `<MAIL_DOMAIN>.mail.key`, `dkim-value.txt` and `dns-record.txt`.
+
+2. Send a message from the webmail to a local mailbox you own, for example `postmaster@example.com`, or to an external mailbox.
+
+3. Check the RSPAMD log for the signing symbol:
+
+```bash
+docker compose logs mailserver | grep DKIM_SIGNED | tail -5
+```
+
+You should see a line like this (with your address in `from`):
+
+```
+... from: <alice@example.com>, (default: F (no action): [0.00/100.00] [DKIM_SIGNED(0.00){example.com:s=mail;}]) ... settings_id: outgoing
+```
+
+If the line is missing, look for `cannot load dkim key` or `signing failure` in the logs. Check that `MAIL_DOMAIN` and the `From` domain match and that the key file exists.
+
+4. For a local delivery, check that the delivered message has the header:
+
+```bash
+docker compose exec mailserver grep -ar -m1 '^DKIM-Signature:' /var/mail/vmail/postmaster/
+```
+
+Replace `postmaster` with the recipient mailbox name. The header contains `d=example.com; s=mail;` and `a=rsa-sha256`. The `.Sent` copy saved by the webmail does not have the signature, because the webmail saves it before RSPAMD signs the message. Check the copy in the recipient mailbox.
+
+5. To check the signature end to end, send a message to an external mailbox you control. The receiving server shows the result in its headers, for example `Authentication-Results: ... dkim=pass header.d=example.com`. Also make sure the published DNS key matches the container key:
+
+```bash
+docker compose exec mailserver cat /var/lib/rspamd/dkim/dkim-value.txt
+dig +short TXT mail._domainkey.example.com
+```
+
+If RSPAMD logs `DKIM_SIGNED` but the receiver reports `dkim=permerror` or `dkim=fail`, the DNS `TXT` record is missing, has a typo, or does not match `dkim-value.txt`.
+
+### Key rotation
+
+1. Remove the old key and record files:
+
+```bash
+docker compose exec mailserver rm -f /var/lib/rspamd/dkim/example.com.mail.key \
+  /var/lib/rspamd/dkim/dkim-value.txt /var/lib/rspamd/dkim/dns-record.txt
+```
+
+2. Restart the container: `docker compose restart mailserver`. A new key and record are generated and logged.
+3. Publish the new TXT record. Keep the old record until the new one is visible in DNS (wait for the record TTL), then remove the old one.
+
+## Webmail (SvelteKit)
+
+- `/login` shows the sign-in page with **Sign in with Forgejo**.
+- `/auth/login` starts the OAuth2 authorization code flow with PKCE (state and verifier in short-lived HttpOnly cookies).
+- `/auth/callback` exchanges the code at `<FORGEJO_URL>/login/oauth/access_token`, reads the user from `<FORGEJO_URL>/api/v1/user`, and sets a signed HttpOnly session cookie (HMAC-SHA256 with `SESSION_SECRET`, 7 days).
+- The mailbox name is the Forgejo email prefix when the email uses `MAIL_DOMAIN`, otherwise the Forgejo login name, lowercased. The name must be valid (`a-z0-9._-`, starting with a letter or digit, at most 64 characters), be listed in `/etc/smtpd/vusers` (or static `MAIL_USERS`), and have an existing Maildir folder. Invalid characters are rejected, not removed, so one Forgejo account cannot map onto another mailbox. Other Forgejo accounts get a "no mailbox" or sign-in failed message and cannot read or send mail. `/auth/callback` redirects them to `/login?error=no_mailbox` without setting a session cookie. Existing sessions stop working when the mailbox is removed from the active mailbox list or its folder is missing.
+- The webmail runs as the unprivileged `vmail` user with no extra groups. It can access the mail store and update only the three sender-list map files in `/var/lib/rspamd-maps/user/`; it has no access to `/var/lib/rspamd` (DKIM keys, RSPAMD state and other maps), `/run/rspamd`, TLS keys, SMTP credentials, ACME state or Redis data. At startup the entrypoint runs `assert-webmail-isolation.sh` as `vmail`. It refuses to start the container if `vmail` can read or write these protected paths, can write config directories, or cannot write its sender maps. Redis, RSPAMD and the map updater also run as unprivileged users. Only supervisord, OpenSMTPD, the TLS certificate service (`tls-acme`) and the Forgejo sync service (`forgejo-sync`) run as root, after the entrypoint removed all loop device nodes and dropped `SYS_ADMIN` and `MKNOD`. The TLS service runs as root so `acme.sh` can bind port 80, write `/etc/smtpd/tls` and restart OpenSMTPD; its state directory `/var/lib/acme` is root-only (mode 700). The Forgejo sync service runs as root to create Maildir folders, write `/etc/smtpd/vusers` and reload OpenSMTPD; it reads `FORGEJO_ADMIN_TOKEN` from its environment. All other services get empty Forgejo admin token variables, and `SMTP_AUTH_USERS` is removed from the environment after the hashed credentials table is written.
+- `/inbox`, `/junk`, and `/sent` list Maildir messages; `/mail/<id>` shows a message (HTML in a sandboxed iframe), marks it read, and supports delete and attachment download; `/compose` sends mail through OpenSMTPD and saves a copy in `.Sent`. The **Junk** folder lists messages that RSPAMD flagged as spam, with a **Move to Inbox** button on each row to rescue a message without opening it. A message in Inbox has **Report spam**, which trains RSPAMD on the message and moves it to `.Junk`. A message in Junk has **Not spam** (trains RSPAMD and moves it to Inbox) and **Move to Inbox** (moves it without training). Moves keep the read and flagged state.
+- `/lists` shows the **Blacklist**, **Greylist**, and **Whitelist** sender lists. You can edit an address, move it to another list, or remove it without opening a message. The **Sender** menu in the message view adds the sender address to one of these lists, or removes it. The menu shows the current list for the sender. Changes apply to future mail from that address.
+- Storage usage in the sidebar comes from `statfs` on the mail filesystem.
+
+### Local development
+
+```bash
+cd webmail
+npm install
+npm run dev
+```
+
+Environment variables for the webmail: `ORIGIN`, `FORGEJO_URL`, `FORGEJO_CLIENT_ID`, `FORGEJO_CLIENT_SECRET`, `SESSION_SECRET`, `MAIL_DOMAIN`, `MAIL_USERS` (default `postmaster`, additional static mailboxes that can sign in), `MAIL_VUSERS_FILE` (default `/etc/smtpd/vusers`, the OpenSMTPD mailbox table written by the entrypoint and `forgejo-sync`; static `MAIL_USERS` entries are also accepted, and when the file is absent only `MAIL_USERS` is used), `MAILDIR_ROOT` (default `/var/mail/vmail`), `SMTP_HOST` (default `127.0.0.1`), `SMTP_PORT` (default `10025`), `MAIL_STORAGE_SIZE` (default `5G`), `MAIL_LOW_SPACE_PERCENT` (default `10`, the free-space warning threshold), `SENDER_LISTS_DIR` (default `/var/lib/rspamd-maps/user`, where the webmail writes `user-blacklist.map`, `user-greylist.map`, and `user-whitelist.map`), `RSPAMD_URL` (default `http://127.0.0.1:11334`, the RSPAMD controller used for spam and ham training). The `forgejo-sync` service also reads `FORGEJO_ADMIN_TOKEN` (optional), `FORGEJO_SYNC_INTERVAL` (default `300`), `FORGEJO_SYNC_ENABLED`, `MAILDIR_ROOT` and `MAIL_VUSERS_FILE`.
+
+## DNS and production notes
+
+- Point an `MX` record for `MAIL_DOMAIN` to `MAIL_HOSTNAME`, and an `A`/`AAAA` record for `MAIL_HOSTNAME` to the server.
+- Set `PTR` (reverse DNS) for the server IP to `MAIL_HOSTNAME`.
+- Publish `SPF`, `DKIM` and `DMARC` records for your domain. See **DKIM signing and DNS records** above.
+- Open ports 25, 465, 587 and 3000, plus port 80 for automatic TLS (ACME), which is enabled by default. If you disable ACME and use mounted certificates, port 80 is not required. Alternatively, put a TLS reverse proxy in front of 3000 and set `ORIGIN` to the HTTPS URL.
+- Check the terms of each DNS blocklist before using it in production.

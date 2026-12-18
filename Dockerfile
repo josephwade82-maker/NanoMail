@@ -1,0 +1,57 @@
+# NanoMail - Alpine Linux mail server + Svelte webmail + RSPAMD
+# Stage 1: build the SvelteKit webmail client
+FROM node:22-alpine AS webbuild
+WORKDIR /app
+COPY webmail/package.json webmail/package-lock.json ./
+RUN npm ci
+COPY webmail/ ./
+RUN npm run build
+
+# Stage 2: runtime on Alpine Linux
+FROM alpine:3.22
+RUN apk add --no-cache \
+      opensmtpd \
+      opensmtpd-filter-rspamd \
+      openssl \
+      acme.sh \
+      curl \
+      socat \
+      nodejs \
+      supervisor \
+      setpriv \
+      e2fsprogs \
+      ca-certificates \
+      tzdata \
+      rspamd \
+      redis \
+ && adduser -D -H -h /var/mail/vmail -s /sbin/nologin vmail \
+ && mkdir -p /etc/smtpd/tls /etc/rspamd/local.d /run/rspamd /var/lib/rspamd-maps/user /var/lib/redis /var/lib/mailserver /var/lib/acme /var/mail /app \
+ && chown -R rspamd:rspamd /run/rspamd /var/lib/rspamd /var/lib/rspamd-maps \
+ && chown -R redis:redis /var/lib/redis \
+ && chmod 750 /run/rspamd /var/lib/redis \
+ && chmod 700 /var/lib/acme
+
+WORKDIR /app
+COPY --from=webbuild /app/build ./build
+
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/supervisord.conf /etc/supervisord.conf
+COPY docker/smtpd.conf /etc/smtpd/smtpd.conf.template
+COPY docker/rspamd/local.d/ /etc/rspamd/local.d/
+COPY docker/rspamd-update.sh /usr/local/bin/rspamd-update.sh
+COPY docker/tls-acme.sh /usr/local/bin/tls-acme.sh
+COPY docker/forgejo-sync.mjs /usr/local/bin/forgejo-sync.mjs
+COPY docker/storage-watch.sh /usr/local/bin/storage-watch.sh
+COPY docker/assert-webmail-isolation.sh /usr/local/bin/assert-webmail-isolation.sh
+COPY scripts/backup-restore.sh /usr/local/bin/backup-restore.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/rspamd-update.sh /usr/local/bin/tls-acme.sh /usr/local/bin/forgejo-sync.mjs /usr/local/bin/storage-watch.sh /usr/local/bin/assert-webmail-isolation.sh /usr/local/bin/backup-restore.sh \
+ && chmod -R a+rX /etc/rspamd/local.d
+
+EXPOSE 25 80 465 587 3000
+VOLUME ["/var/lib/mailserver", "/var/lib/redis", "/var/lib/rspamd/dkim", "/var/lib/rspamd-maps", "/var/lib/acme", "/etc/smtpd/tls"]
+
+# The webmail /healthz endpoint checks the webmail, mail storage, Redis, RSPAMD and OpenSMTPD.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:3000/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -1,0 +1,80 @@
+services:
+  mailserver:
+    build: .
+    # Defaults keep the standard setup. The smoke test overrides these values
+    # to use an isolated image, container and random loopback host ports.
+    image: ${NANOMAIL_IMAGE:-nanomail:latest}
+    container_name: ${NANOMAIL_CONTAINER_NAME:-nanomail}
+    hostname: ${MAIL_HOSTNAME:-mail.example.com}
+    restart: unless-stopped
+    # The entrypoint needs CAP_SYS_ADMIN to loop-mount the 5 GB ext4 mail image.
+    # It drops CAP_SYS_ADMIN and CAP_MKNOD before it starts supervisord.
+    cap_add:
+      - SYS_ADMIN
+    # Docker's default AppArmor profile blocks mount(2) on AppArmor hosts.
+    # This option is a no-op on hosts without AppArmor.
+    security_opt:
+      - apparmor=unconfined
+    # Allow only loop-control (char 10:237) and loop block devices (major 7).
+    # The entrypoint creates their /dev nodes and removes them after the mount.
+    device_cgroup_rules:
+      - "c 10:237 rwm"
+      - "b 7:* rmw"
+    ports:
+      - "${NANOMAIL_PUBLISH_SMTP:-25:25}"         # SMTP (inbound mail from other servers, filtered by RSPAMD)
+      - "${NANOMAIL_PUBLISH_HTTP:-80:80}"         # HTTP-01 challenge for automatic TLS certificates (enabled by default)
+      - "${NANOMAIL_PUBLISH_SMTPS:-465:465}"      # SMTPS submission (authenticated)
+      - "${NANOMAIL_PUBLISH_SUBMISSION:-587:587}" # SMTP submission with STARTTLS (authenticated)
+      - "${NANOMAIL_PUBLISH_WEBMAIL:-3000:3000}"  # Svelte webmail UI
+    environment:
+      MAIL_DOMAIN: ${MAIL_DOMAIN:-example.com}
+      MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.example.com}
+      MAIL_USERS: ${MAIL_USERS:-postmaster}
+      SMTP_AUTH_USERS: ${SMTP_AUTH_USERS:-}
+      MAIL_STORAGE_SIZE: ${MAIL_STORAGE_SIZE:-5G}
+      # Warn in the logs and webmail when free space is at or below this percent.
+      MAIL_LOW_SPACE_PERCENT: ${MAIL_LOW_SPACE_PERCENT:-10}
+      # Seconds between low-space checks (default 300 = 5 minutes).
+      MAIL_SPACE_CHECK_INTERVAL: ${MAIL_SPACE_CHECK_INTERVAL:-300}
+      # Automatic TLS certificate issuance and renewal (ACME HTTP-01), enabled
+      # by default. Existing or mounted certs in /etc/smtpd/tls take precedence.
+      ACME_ENABLED: ${ACME_ENABLED:-true}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_SERVER: ${ACME_SERVER:-letsencrypt}
+      ACME_CHECK_INTERVAL: ${ACME_CHECK_INTERVAL:-43200}
+      ORIGIN: ${ORIGIN:-http://localhost:3000}
+      FORGEJO_URL: ${FORGEJO_URL:-}
+      FORGEJO_CLIENT_ID: ${FORGEJO_CLIENT_ID:-}
+      FORGEJO_CLIENT_SECRET: ${FORGEJO_CLIENT_SECRET:-}
+      # Optional Forgejo mailbox provisioning (site admin token with read:admin scope)
+      FORGEJO_ADMIN_TOKEN: ${FORGEJO_ADMIN_TOKEN:-}
+      FORGEJO_SYNC_INTERVAL: ${FORGEJO_SYNC_INTERVAL:-300}
+      FORGEJO_SYNC_ENABLED: ${FORGEJO_SYNC_ENABLED:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      RSPAMD_URL: ${RSPAMD_URL:-http://127.0.0.1:11334}
+      # RSPAMD automatic list updates (comma-separated http(s) URLs)
+      RSPAMD_BLACKLIST_URLS: ${RSPAMD_BLACKLIST_URLS:-}
+      RSPAMD_WHITELIST_URLS: ${RSPAMD_WHITELIST_URLS:-}
+      RSPAMD_UPDATE_INTERVAL: ${RSPAMD_UPDATE_INTERVAL:-21600}
+    volumes:
+      # Holds mail.img, the fixed 5 GB filesystem mounted at /var/mail.
+      - mailstore:/var/lib/mailserver
+      # OpenSMTPD cert/key: mounted certs take precedence; otherwise a temporary
+      # self-signed fallback is replaced by ACME-issued certs.
+      - certs:/etc/smtpd/tls
+      # acme.sh account and certificate state for automatic TLS.
+      - acmedata:/var/lib/acme
+      # Redis data for RSPAMD greylisting state and Bayes learning.
+      - rspamddb:/var/lib/redis
+      # DKIM private key and generated DNS record files.
+      - dkimkeys:/var/lib/rspamd/dkim
+      # RSPAMD sender maps, including the user lists from the webmail.
+      - rspamdmaps:/var/lib/rspamd-maps
+
+volumes:
+  mailstore:
+  certs:
+  acmedata:
+  rspamddb:
+  dkimkeys:
+  rspamdmaps:

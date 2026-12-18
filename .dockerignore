@@ -1,0 +1,5 @@
+webmail/node_modules
+webmail/.svelte-kit
+webmail/build
+.env
+.git

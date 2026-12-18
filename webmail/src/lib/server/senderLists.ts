@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { senderListsDir } from './config';
+import { isValidLocalPart, mailDomain, senderListsDir } from './config';
 
 export type SenderList = 'blacklist' | 'greylist' | 'whitelist';
+export type SenderLists = Record<SenderList, string[]>;
 
 const SENDER_LISTS: SenderList[] = ['blacklist', 'greylist', 'whitelist'];
 
@@ -25,11 +26,28 @@ export function isSenderList(value: string): value is SenderList {
   return (SENDER_LISTS as string[]).includes(value);
 }
 
+function normalizeMailbox(input: string): string | null {
+  const local = input.trim().toLowerCase();
+  if (!isValidLocalPart(local)) return null;
+  return `${local}@${mailDomain()}`;
+}
+
 function mapPath(list: SenderList): string {
   return path.join(senderListsDir(), FILES[list]);
 }
 
-async function readEntries(list: SenderList): Promise<string[]> {
+interface StoredEntry {
+  mailbox: string;
+  sender: string;
+}
+
+type StoredLists = Record<SenderList, StoredEntry[]>;
+
+function entryKey(entry: StoredEntry): string {
+  return `${entry.mailbox}|${entry.sender}`;
+}
+
+async function readEntries(list: SenderList): Promise<StoredEntry[]> {
   let raw: string;
   try {
     raw = await fs.readFile(mapPath(list), 'utf8');
@@ -38,23 +56,30 @@ async function readEntries(list: SenderList): Promise<string[]> {
     throw err;
   }
   const seen = new Set<string>();
-  const entries: string[] = [];
+  const entries: StoredEntry[] = [];
   for (const line of raw.split(/\r?\n/)) {
     const value = line.replace(/#.*$/, '').trim().toLowerCase();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    entries.push(value);
+    if (!value) continue;
+    const separator = value.indexOf('|');
+    if (separator <= 0 || separator === value.length - 1) continue;
+    const mailbox = value.slice(0, separator);
+    const sender = value.slice(separator + 1);
+    if (!mailbox || !sender || !ADDRESS_RE.test(sender)) continue;
+    const key = `${mailbox}|${sender}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ mailbox, sender });
   }
   return entries;
 }
 
-async function writeEntries(list: SenderList, entries: string[]): Promise<void> {
+async function writeEntries(list: SenderList, entries: StoredEntry[]): Promise<void> {
   const dir = senderListsDir();
   await fs.mkdir(dir, { recursive: true });
   const target = mapPath(list);
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  const header = `# User-managed sender ${list} (written by the NanoMail webmail). One email address per line.\n`;
-  const body = entries.length ? `${entries.join('\n')}\n` : '';
+  const header = `# User-managed sender ${list} (written by the NanoMail webmail). Format: mailbox@domain|sender@domain, one entry per line.\n`;
+  const body = entries.length ? `${entries.map(entryKey).join('\n')}\n` : '';
   try {
     await fs.writeFile(tmp, header + body);
     await fs.chmod(tmp, 0o640);
@@ -65,21 +90,29 @@ async function writeEntries(list: SenderList, entries: string[]): Promise<void> 
   }
 }
 
-type SenderLists = Record<SenderList, string[]>;
-
-async function readAllLists(): Promise<SenderLists> {
-  const lists = {} as SenderLists;
+async function readAllLists(): Promise<StoredLists> {
+  const lists = {} as StoredLists;
   for (const list of SENDER_LISTS) {
     lists[list] = await readEntries(list);
   }
   return lists;
 }
 
-function sameEntries(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((entry, index) => entry === b[index]);
+function listsForMailbox(all: StoredLists, mailbox: string): SenderLists {
+  const lists = {} as SenderLists;
+  for (const list of SENDER_LISTS) {
+    lists[list] = all[list]
+      .filter((entry) => entry.mailbox === mailbox)
+      .map((entry) => entry.sender);
+  }
+  return lists;
 }
 
-async function writeChangedLists(before: SenderLists, after: SenderLists): Promise<void> {
+function sameEntries(a: StoredEntry[], b: StoredEntry[]): boolean {
+  return a.length === b.length && a.every((entry, index) => entryKey(entry) === entryKey(b[index]));
+}
+
+async function writeChangedLists(before: StoredLists, after: StoredLists): Promise<void> {
   for (const list of SENDER_LISTS) {
     if (!sameEntries(before[list], after[list])) {
       await writeEntries(list, after[list]);
@@ -95,61 +128,92 @@ function serialize<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-export function getSenderList(address: string): Promise<SenderList | null> {
+function findEntryList(lists: StoredLists, mailbox: string, sender: string): SenderList | null {
+  return (
+    SENDER_LISTS.find((list) =>
+      lists[list].some((entry) => entry.mailbox === mailbox && entry.sender === sender)
+    ) ?? null
+  );
+}
+
+export function getSenderList(mailboxInput: string, address: string): Promise<SenderList | null> {
+  const mailbox = normalizeMailbox(mailboxInput);
   const addr = normalizeSenderAddress(address);
-  if (!addr) return Promise.resolve(null);
+  if (!mailbox || !addr) return Promise.resolve(null);
   return serialize(async () => {
     const lists = await readAllLists();
-    return SENDER_LISTS.find((list) => lists[list].includes(addr)) ?? null;
+    return findEntryList(lists, mailbox, addr);
   });
 }
 
-export function getSenderLists(): Promise<SenderLists> {
-  return serialize(readAllLists);
+export function getSenderLists(mailboxInput: string): Promise<SenderLists> {
+  const mailbox = normalizeMailbox(mailboxInput);
+  if (!mailbox) {
+    return Promise.resolve({ blacklist: [], greylist: [], whitelist: [] });
+  }
+  return serialize(async () => listsForMailbox(await readAllLists(), mailbox));
 }
 
-function withAddressOnList(before: SenderLists, addr: string, list: SenderList): SenderLists {
-  const after = {} as SenderLists;
+function withAddressOnList(
+  before: StoredLists,
+  mailbox: string,
+  addr: string,
+  list: SenderList
+): StoredLists {
+  const key = `${mailbox}|${addr}`;
+  const after = {} as StoredLists;
   for (const current of SENDER_LISTS) {
+    const existing = before[current].filter((entry) => entryKey(entry) === key);
+    const others = before[current].filter((entry) => entryKey(entry) !== key);
     if (current === list) {
-      after[current] = before[current].includes(addr)
-        ? [...before[current]]
-        : [...before[current].filter((entry) => entry !== addr), addr];
+      after[current] = existing.length ? before[current] : [...others, { mailbox, sender: addr }];
     } else {
-      after[current] = before[current].filter((entry) => entry !== addr);
+      after[current] = others;
     }
   }
   return after;
 }
 
-/** Put the address on one list, or remove it from all lists when list is null. */
-export async function setSenderList(address: string, list: SenderList | null): Promise<void> {
+/** Put the address on one list for this mailbox, or remove it from all its lists when list is null. */
+export async function setSenderList(
+  mailboxInput: string,
+  address: string,
+  list: SenderList | null
+): Promise<void> {
+  const mailbox = normalizeMailbox(mailboxInput);
+  if (!mailbox) throw new Error('Invalid mailbox');
   const addr = normalizeSenderAddress(address);
   if (!addr) throw new Error('Invalid email address');
   if (list === null) {
-    await removeSenderEntry(addr);
+    await removeSenderEntry(mailboxInput, addr);
     return;
   }
   if (!isSenderList(list)) throw new Error('Invalid sender list');
 
   await serialize(async () => {
     const before = await readAllLists();
-    const after = withAddressOnList(before, addr, list);
+    const after = withAddressOnList(before, mailbox, addr, list);
     await writeChangedLists(before, after);
   });
 }
 
-/** Remove an address from all lists. Returns the list it was on, or null. */
-export function removeSenderEntry(address: string): Promise<SenderList | null> {
+/** Remove an address from all lists for this mailbox. Returns the list it was on, or null. */
+export function removeSenderEntry(
+  mailboxInput: string,
+  address: string
+): Promise<SenderList | null> {
+  const mailbox = normalizeMailbox(mailboxInput);
   const addr = normalizeSenderAddress(address);
-  if (!addr) return Promise.resolve(null);
+  if (!mailbox || !addr) return Promise.resolve(null);
   return serialize(async () => {
     const before = await readAllLists();
-    const foundList = SENDER_LISTS.find((list) => before[list].includes(addr)) ?? null;
+    const foundList = findEntryList(before, mailbox, addr);
     if (!foundList) return null;
-    const after = {} as SenderLists;
+    const after = {} as StoredLists;
     for (const list of SENDER_LISTS) {
-      after[list] = before[list].filter((entry) => entry !== addr);
+      after[list] = before[list].filter(
+        (entry) => !(entry.mailbox === mailbox && entry.sender === addr)
+      );
     }
     await writeChangedLists(before, after);
     return foundList;
@@ -161,21 +225,24 @@ type AddSenderResult =
   | { status: 'moved'; list: SenderList; from: SenderList }
   | { status: 'already-listed'; list: SenderList };
 
-/** Add an address to a list, using the same single-list rules as setSenderList. */
+/** Add an address for this mailbox to a list, using the same single-list rules as setSenderList. */
 export async function addSenderEntry(
+  mailboxInput: string,
   addressInput: string,
   list: SenderList
 ): Promise<AddSenderResult> {
+  const mailbox = normalizeMailbox(mailboxInput);
+  if (!mailbox) throw new Error('Invalid mailbox');
   const addr = normalizeSenderAddress(addressInput);
   if (!addr) throw new Error('Invalid email address');
   if (!isSenderList(list)) throw new Error('Invalid sender list');
 
   return serialize(async () => {
     const before = await readAllLists();
-    const existing = SENDER_LISTS.find((current) => before[current].includes(addr));
+    const existing = findEntryList(before, mailbox, addr);
     if (existing === list) return { status: 'already-listed', list };
 
-    const after = withAddressOnList(before, addr, list);
+    const after = withAddressOnList(before, mailbox, addr, list);
     await writeChangedLists(before, after);
     return existing ? { status: 'moved', list, from: existing } : { status: 'added', list };
   });
@@ -183,12 +250,15 @@ export async function addSenderEntry(
 
 type EditSenderResult = 'updated' | 'missing';
 
-/** Change an address and/or move it to another list. */
+/** Change an address and/or move it to another list for this mailbox. */
 export async function editSenderEntry(
+  mailboxInput: string,
   oldAddressInput: string,
   newAddressInput: string,
   targetList: SenderList
 ): Promise<EditSenderResult> {
+  const mailbox = normalizeMailbox(mailboxInput);
+  if (!mailbox) throw new Error('Invalid mailbox');
   const oldAddr = normalizeSenderAddress(oldAddressInput);
   if (!oldAddr) throw new Error('Invalid email address');
   const newAddr = normalizeSenderAddress(newAddressInput);
@@ -197,30 +267,43 @@ export async function editSenderEntry(
 
   return serialize(async () => {
     const before = await readAllLists();
-    const foundList = SENDER_LISTS.find((list) => before[list].includes(oldAddr));
+    const foundList = findEntryList(before, mailbox, oldAddr);
     if (!foundList) return 'missing';
 
-    const after = {} as SenderLists;
+    const after = {} as StoredLists;
     if (foundList === targetList) {
-      const seen = new Set<string>();
-      after[targetList] = before[targetList]
-        .map((entry) => (entry === oldAddr ? newAddr : entry))
-        .filter((entry) => {
-          if (entry !== newAddr) return true;
-          if (seen.has(entry)) return false;
-          seen.add(entry);
-          return true;
-        });
       for (const list of SENDER_LISTS) {
-        if (list !== targetList) {
-          after[list] = before[list].filter((entry) => entry !== newAddr);
+        if (list === targetList) {
+          const seen = new Set<string>();
+          after[list] = before[list]
+            .map((entry) =>
+              entry.mailbox === mailbox && entry.sender === oldAddr
+                ? { mailbox, sender: newAddr }
+                : entry
+            )
+            .filter((entry) => {
+              const key = entryKey(entry);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            });
+        } else {
+          after[list] = before[list].filter(
+            (entry) => !(entry.mailbox === mailbox && entry.sender === newAddr)
+          );
         }
       }
     } else {
       for (const list of SENDER_LISTS) {
-        after[list] = before[list].filter((entry) => entry !== oldAddr && entry !== newAddr);
+        after[list] = before[list].filter(
+          (entry) =>
+            !(
+              entry.mailbox === mailbox &&
+              (entry.sender === oldAddr || entry.sender === newAddr)
+            )
+        );
       }
-      after[targetList].push(newAddr);
+      after[targetList].push({ mailbox, sender: newAddr });
     }
     await writeChangedLists(before, after);
     return 'updated';

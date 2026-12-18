@@ -54,7 +54,7 @@
     <p class="alert alert-error" style="margin-bottom: 14px">{error}</p>
   {/if}
   <p class="muted list-intro">
-    These lists match the sender address shown in a message. Changes apply to future mail.
+    These lists apply only to your mailbox. They match the sender address shown in a message. Changes apply to future mail.
   </p>
 
   <div class="sender-sections">

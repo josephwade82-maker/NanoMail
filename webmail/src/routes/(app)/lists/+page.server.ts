@@ -10,15 +10,17 @@ import {
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals }) => {
-  if (!locals.user) redirect(303, '/login');
+  const user = locals.user;
+  if (!user) redirect(303, '/login');
   return {
-    lists: await getSenderLists()
+    lists: await getSenderLists(user.local)
   };
 };
 
 export const actions: Actions = {
   add: async ({ locals, request }) => {
-    if (!locals.user) redirect(303, '/login');
+    const user = locals.user;
+    if (!user) redirect(303, '/login');
     const form = await request.formData();
     const address = normalizeSenderAddress(String(form.get('address') || ''));
     if (!address) return fail(400, { error: 'Enter a valid email address.' });
@@ -28,7 +30,7 @@ export const actions: Actions = {
     }
     const list = rawList;
     try {
-      const result = await addSenderEntry(address, list);
+      const result = await addSenderEntry(user.local, address, list);
       if (result.status === 'already-listed') {
         return fail(409, { error: `${address} is already listed in the ${list}.` });
       }
@@ -44,12 +46,13 @@ export const actions: Actions = {
     }
   },
   remove: async ({ locals, request }) => {
-    if (!locals.user) redirect(303, '/login');
+    const user = locals.user;
+    if (!user) redirect(303, '/login');
     const form = await request.formData();
     const address = normalizeSenderAddress(String(form.get('address') || ''));
     if (!address) return fail(400, { error: 'Enter a valid email address.' });
     try {
-      const list = await removeSenderEntry(address);
+      const list = await removeSenderEntry(user.local, address);
       if (!list) return fail(404, { error: 'That address is not in a sender list.' });
       return { notice: `Removed ${address} from the ${list}.` };
     } catch (err) {
@@ -58,7 +61,8 @@ export const actions: Actions = {
     }
   },
   edit: async ({ locals, request }) => {
-    if (!locals.user) redirect(303, '/login');
+    const user = locals.user;
+    if (!user) redirect(303, '/login');
     const form = await request.formData();
     const oldAddress = normalizeSenderAddress(String(form.get('oldAddress') || ''));
     if (!oldAddress) return fail(400, { error: 'The old address is not valid.' });
@@ -72,7 +76,7 @@ export const actions: Actions = {
     }
     const list = rawList;
     try {
-      const result = await editSenderEntry(oldAddress, newAddress, list);
+      const result = await editSenderEntry(user.local, oldAddress, newAddress, list);
       if (result === 'missing') {
         return fail(404, { error: 'That address is no longer in a sender list.' });
       }

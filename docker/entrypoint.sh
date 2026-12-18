@@ -205,9 +205,17 @@ for map in user-blacklist user-greylist user-whitelist; do
     fi
   fi
   if [ ! -f "$f" ]; then
-    printf '# User-managed sender list (%s). One email address per line.\n' "$map" > "$f"
+    printf '# User-managed sender list (%s). Format: mailbox@domain|sender@domain, one entry per line.\n' "$map" > "$f"
   fi
 done
+
+log "Migrating legacy sender-list entries to per-mailbox entries"
+if ! MAILDIR_ROOT="$MAIL_VROOT" SENDER_LISTS_DIR="$MAP_DIR/user" MAIL_DOMAIN="$MAIL_DOMAIN" \
+  MAIL_USERS="$MAIL_USERS" MAIL_VUSERS_FILE=/etc/smtpd/vusers \
+  node /usr/local/bin/migrate-sender-lists.mjs; then
+  log "Sender-list migration failed"
+  exit 1
+fi
 
 # DKIM key for outgoing mail (selector "mail", 2048-bit RSA).
 DKIM_SELECTOR=mail

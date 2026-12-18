@@ -39,7 +39,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const message = await getMessage(user.local, folder, params.id);
   if (!message) error(404, 'Message not found');
   const sender = normalizeSenderAddress(senderAddress(message.from));
-  const senderList = sender ? await getSenderList(sender) : null;
+  const senderList = sender ? await getSenderList(user.local, sender) : null;
   const notice = noticeFor(url.searchParams.get('listed'), sender);
   return { message, folder, sender, senderList, notice };
 };
@@ -133,7 +133,7 @@ export const actions: Actions = {
     }
     const list: SenderList | null = rawList === 'none' ? null : rawList;
     try {
-      await setSenderList(address, list);
+      await setSenderList(user.local, address, list);
     } catch (err) {
       console.error('[sender-list] update failed:', err);
       return fail(500, { error: 'Could not update the sender list.' });

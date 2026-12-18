@@ -333,16 +333,17 @@ async function atomicWriteMap(file, content, meta) {
   }
 }
 
-async function addMapEntry(file, address) {
+async function addMapEntry(file, mailbox, address) {
   await backupMap(file);
   const current = await fs.readFile(file, 'utf8');
   const normalized = current.replace(/\r\n/g, '\n');
+  const entry = `${mailbox.trim().toLowerCase()}|${address.trim().toLowerCase()}`;
   const exists = normalized
     .split('\n')
     .map((line) => line.replace(/#.*$/, '').trim().toLowerCase())
-    .includes(address);
+    .includes(entry);
   if (exists) return;
-  const next = `${normalized}${normalized === '' || normalized.endsWith('\n') ? '' : '\n'}${address}\n`;
+  const next = `${normalized}${normalized === '' || normalized.endsWith('\n') ? '' : '\n'}${entry}\n`;
   await atomicWriteMap(file, next, mapBackups.get(file));
 }
 
@@ -776,10 +777,13 @@ async function main() {
       helo,
       queueId: `int-${runId}-black`
     };
-    await addMapEntry(blacklistMap, blacklistAddress);
+    await addMapEntry(blacklistMap, recipient, blacklistAddress);
     const scan = await waitForSymbol(args, 'NANOMAIL_USER_BLACKLIST');
     const blacklistScore = symbolScore(getSymbol(scan, 'NANOMAIL_USER_BLACKLIST'));
     check(Math.abs(blacklistScore - 8) < 0.01, 'sender blacklist map adds NANOMAIL_USER_BLACKLIST with score 8', `score=${blacklistScore}`);
+    const otherRecipient = local === 'postmaster' ? `nanomail-other-${runId}@${domain}` : `postmaster@${domain}`;
+    const otherScan = await scanMessage({ ...args, to: otherRecipient, queueId: `int-${runId}-black-other` });
+    check(!getSymbol(otherScan, 'NANOMAIL_USER_BLACKLIST'), 'sender blacklist entry applies only to its mailbox');
 
     testMessages.push({ local, subject });
     const sent = await smtpSend({ port: smtpPort, helo, from: blacklistAddress, to: recipient, message });
@@ -810,7 +814,7 @@ async function main() {
       helo,
       queueId: `int-${runId}-white`
     };
-    await addMapEntry(whitelistMap, whitelistAddress);
+    await addMapEntry(whitelistMap, recipient, whitelistAddress);
     const scan = await waitForSymbol(args, 'NANOMAIL_USER_WHITELIST');
     const whitelistScore = symbolScore(getSymbol(scan, 'NANOMAIL_USER_WHITELIST'));
     check(Math.abs(whitelistScore + 8) < 0.01, 'sender whitelist map adds NANOMAIL_USER_WHITELIST with score -8', `score=${whitelistScore}`);
@@ -844,7 +848,7 @@ async function main() {
       helo: `mx.greylist.invalid`,
       queueId: `int-${runId}-grey`
     };
-    await addMapEntry(greylistMap, greylistAddress);
+    await addMapEntry(greylistMap, recipient, greylistAddress);
     const localScan = await waitForSymbol({ ...scanArgs, ip: '127.0.0.1' }, 'NANOMAIL_USER_GREYLIST');
     const greylistScore = symbolScore(getSymbol(localScan, 'NANOMAIL_USER_GREYLIST'));
     check(Math.abs(greylistScore - 4.5) < 0.01, 'sender greylist map adds NANOMAIL_USER_GREYLIST with score 4.5', `score=${greylistScore}`);

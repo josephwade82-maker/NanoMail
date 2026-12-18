@@ -16,10 +16,15 @@ if [ "${NANOMAIL_TEST_IN_CONTAINER:-}" != "1" ] && [ ! -f /etc/smtpd/smtpd.conf 
 fi
 
 exec node --input-type=module - "$@" <<'NODE'
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const waitTimeout = Number(process.env.NANOMAIL_TEST_TIMEOUT_MS) || 15000;
 const mapTimeout = Math.max(waitTimeout, 15000);
@@ -34,6 +39,7 @@ const vusersFile = process.env.MAIL_VUSERS_FILE || '/etc/smtpd/vusers';
 const maildirRoot = path.resolve(process.env.MAILDIR_ROOT || '/var/mail/vmail');
 const senderListsDir = path.resolve(process.env.SENDER_LISTS_DIR || '/var/lib/rspamd-maps/user');
 const dkimDir = path.resolve(process.env.NANOMAIL_TEST_DKIM_DIR || '/var/lib/rspamd/dkim');
+const migrationScript = process.env.NANOMAIL_TEST_MIGRATION_SCRIPT || '/usr/local/bin/migrate-sender-lists.mjs';
 const testExternalIp = process.env.NANOMAIL_TEST_EXTERNAL_IP || '203.0.113.2';
 
 let passed = 0;
@@ -887,6 +893,73 @@ async function main() {
       && !/greylist|try again/i.test(retrySmtp);
     check(retryAllowed, 'greylisted sender is accepted after the timeout', `action=${formatDetail(retry.action)} smtp=${formatDetail(retrySmtp)}`);
     check(Boolean(getSymbol(retry, 'GREYLIST')), 'retry carries the GREYLIST pass symbol', formatDetail(Object.keys(retry.symbols || {}).filter((key) => key.includes('GREY'))));
+  });
+
+  await runSection('Legacy sender-list migration', async () => {
+    const migrationRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nanomail-sender-migration-'));
+    try {
+      const tempMaildir = path.join(migrationRoot, 'maildir');
+      const tempMaps = path.join(migrationRoot, 'maps');
+      const tempVusers = path.join(migrationRoot, 'vusers');
+      await fs.mkdir(tempMaps, { recursive: true });
+      await fs.mkdir(path.join(tempMaildir, 'alice', 'new'), { recursive: true });
+      await fs.mkdir(path.join(tempMaildir, 'bob', 'new'), { recursive: true });
+      await fs.writeFile(tempVusers, `carol@${domain}\tvmail\noutsider@other.invalid\tvmail\n`);
+      const mailboxes = ['alice', 'bob', 'carol', 'dave'].map((name) => `${name}@${domain}`);
+      const fixtures = [
+        ['user-blacklist.map', `legacy-black-${runId}@legacy.invalid`],
+        ['user-greylist.map', `legacy-grey-${runId}@legacy.invalid`],
+        ['user-whitelist.map', `legacy-white-${runId}@legacy.invalid`]
+      ].map(([name, sender]) => ({
+        name,
+        sender,
+        path: path.join(tempMaps, name),
+        original: `# Legacy fixture\n${sender}\n`
+      }));
+      for (const fixture of fixtures) await fs.writeFile(fixture.path, fixture.original);
+
+      await execFileAsync(process.execPath, [migrationScript], {
+        env: {
+          ...process.env,
+          SENDER_LISTS_DIR: tempMaps,
+          MAILDIR_ROOT: tempMaildir,
+          MAIL_DOMAIN: domain,
+          MAIL_USERS: 'dave',
+          MAIL_VUSERS_FILE: tempVusers
+        },
+        timeout: waitTimeout
+      });
+
+      for (const fixture of fixtures) {
+        const mapText = await fs.readFile(fixture.path, 'utf8');
+        const entries = mapText
+          .split(/\r?\n/)
+          .map((line) => line.replace(/#.*$/, '').trim().toLowerCase())
+          .filter(Boolean);
+        const expected = mailboxes.map((mailbox) => `${mailbox}|${fixture.sender}`);
+        const missing = expected.filter((entry) => !entries.includes(entry));
+        const reasons = [];
+        if (missing.length) reasons.push(`missing: ${missing.join(', ')}`);
+        if (entries.includes(fixture.sender)) reasons.push('legacy bare line remains');
+        check(
+          reasons.length === 0,
+          `legacy sender in ${fixture.name} migrates to every mailbox`,
+          reasons.join('; ')
+        );
+
+        const backupPath = `${fixture.path}.pre-mailbox-migration.bak`;
+        const backupText = await fs.readFile(backupPath, 'utf8').catch(() => null);
+        check(
+          backupText === fixture.original,
+          `${fixture.name} backup keeps the old map`,
+          backupText === null
+            ? `missing ${path.basename(backupPath)}`
+            : 'backup content differs from the old map'
+        );
+      }
+    } finally {
+      await fs.rm(migrationRoot, { recursive: true, force: true });
+    }
   });
 
   await runSection('DKIM signing', async () => {

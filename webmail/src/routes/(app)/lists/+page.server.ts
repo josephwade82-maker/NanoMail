@@ -1,5 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
 import {
+  addSenderEntry,
   editSenderEntry,
   getSenderLists,
   isSenderList,
@@ -16,6 +17,32 @@ export const load: PageServerLoad = async ({ locals }) => {
 };
 
 export const actions: Actions = {
+  add: async ({ locals, request }) => {
+    if (!locals.user) redirect(303, '/login');
+    const form = await request.formData();
+    const address = normalizeSenderAddress(String(form.get('address') || ''));
+    if (!address) return fail(400, { error: 'Enter a valid email address.' });
+    const rawList = String(form.get('list') || '');
+    if (!isSenderList(rawList)) {
+      return fail(400, { error: 'Choose a valid list.' });
+    }
+    const list = rawList;
+    try {
+      const result = await addSenderEntry(address, list);
+      if (result.status === 'already-listed') {
+        return fail(409, { error: `${address} is already listed in the ${list}.` });
+      }
+      if (result.status === 'moved') {
+        return {
+          notice: `${address} was already listed in the ${result.from}; moved it to the ${list}.`
+        };
+      }
+      return { notice: `Added ${address} to the ${list}.` };
+    } catch (err) {
+      console.error('[sender-lists] add failed:', err);
+      return fail(500, { error: 'Could not add the address.' });
+    }
+  },
   remove: async ({ locals, request }) => {
     if (!locals.user) redirect(303, '/login');
     const form = await request.formData();

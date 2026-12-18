@@ -108,6 +108,20 @@ export function getSenderLists(): Promise<SenderLists> {
   return serialize(readAllLists);
 }
 
+function withAddressOnList(before: SenderLists, addr: string, list: SenderList): SenderLists {
+  const after = {} as SenderLists;
+  for (const current of SENDER_LISTS) {
+    if (current === list) {
+      after[current] = before[current].includes(addr)
+        ? [...before[current]]
+        : [...before[current].filter((entry) => entry !== addr), addr];
+    } else {
+      after[current] = before[current].filter((entry) => entry !== addr);
+    }
+  }
+  return after;
+}
+
 /** Put the address on one list, or remove it from all lists when list is null. */
 export async function setSenderList(address: string, list: SenderList | null): Promise<void> {
   const addr = normalizeSenderAddress(address);
@@ -120,16 +134,7 @@ export async function setSenderList(address: string, list: SenderList | null): P
 
   await serialize(async () => {
     const before = await readAllLists();
-    const after = {} as SenderLists;
-    for (const current of SENDER_LISTS) {
-      if (current === list) {
-        after[current] = before[current].includes(addr)
-          ? [...before[current]]
-          : [...before[current].filter((entry) => entry !== addr), addr];
-      } else {
-        after[current] = before[current].filter((entry) => entry !== addr);
-      }
-    }
+    const after = withAddressOnList(before, addr, list);
     await writeChangedLists(before, after);
   });
 }
@@ -148,6 +153,31 @@ export function removeSenderEntry(address: string): Promise<SenderList | null> {
     }
     await writeChangedLists(before, after);
     return foundList;
+  });
+}
+
+type AddSenderResult =
+  | { status: 'added'; list: SenderList }
+  | { status: 'moved'; list: SenderList; from: SenderList }
+  | { status: 'already-listed'; list: SenderList };
+
+/** Add an address to a list, using the same single-list rules as setSenderList. */
+export async function addSenderEntry(
+  addressInput: string,
+  list: SenderList
+): Promise<AddSenderResult> {
+  const addr = normalizeSenderAddress(addressInput);
+  if (!addr) throw new Error('Invalid email address');
+  if (!isSenderList(list)) throw new Error('Invalid sender list');
+
+  return serialize(async () => {
+    const before = await readAllLists();
+    const existing = SENDER_LISTS.find((current) => before[current].includes(addr));
+    if (existing === list) return { status: 'already-listed', list };
+
+    const after = withAddressOnList(before, addr, list);
+    await writeChangedLists(before, after);
+    return existing ? { status: 'moved', list, from: existing } : { status: 'added', list };
   });
 }
 

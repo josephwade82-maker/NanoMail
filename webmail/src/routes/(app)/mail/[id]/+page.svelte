@@ -7,6 +7,7 @@
     senderAddress,
     senderName
   } from '$lib/format';
+  import { withBlockedRemoteImages } from '$lib/html';
   import type { PageProps } from './$types';
 
   let { data, form }: PageProps = $props();
@@ -21,6 +22,12 @@
   );
   const backHref = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
   const backLabel = $derived(folder === 'sent' ? 'Sent' : folder === 'junk' ? 'Junk' : 'Inbox');
+  const viewKey = $derived(`${folder}:${message.id}`);
+  let imagesShownFor = $state<string | null>(null);
+  const imagesShown = $derived(imagesShownFor === viewKey);
+  const blockedHtmlBody = $derived(
+    message.htmlBody ? withBlockedRemoteImages(message.htmlBody) : ''
+  );
 
   const listOptions = [
     { value: 'blacklist', label: 'Blacklist', hint: 'Future mail from this sender goes to Junk.' },
@@ -160,7 +167,27 @@
 
     <div class="message-body">
       {#if message.htmlBody}
-        <iframe class="mail-html" sandbox="" srcdoc={message.htmlBody} title="Message content"></iframe>
+        <div class="remote-images-bar">
+          <span>
+            {imagesShown
+              ? 'Remote images are shown for this message.'
+              : 'Remote images are blocked to protect your privacy.'}
+          </span>
+          <button
+            class="btn btn-small"
+            type="button"
+            onclick={() => (imagesShownFor = imagesShown ? null : viewKey)}
+          >
+            {imagesShown ? 'Block remote images' : 'Show remote images'}
+          </button>
+        </div>
+        <iframe
+          class="mail-html"
+          sandbox=""
+          referrerpolicy="no-referrer"
+          srcdoc={imagesShown ? message.htmlBody : blockedHtmlBody}
+          title="Message content"
+        ></iframe>
       {:else if message.textBody}
         <pre class="mail-text">{message.textBody}</pre>
       {:else}

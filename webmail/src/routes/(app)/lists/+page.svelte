@@ -58,6 +58,28 @@
   </p>
 
   <div class="sender-sections">
+    <form class="sender-section sender-add" method="POST" action="?/add">
+      <div class="sender-section-head">
+        <h2>Add address</h2>
+        <p class="muted">Add a new address to a sender list.</p>
+      </div>
+      <div class="sender-add-row">
+        <label>
+          Address
+          <input class="input" name="address" type="email" placeholder="name@example.com" required />
+        </label>
+        <label>
+          List
+          <select class="input" name="list">
+            {#each listOptions as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
+        <button class="btn btn-primary" type="submit">Add</button>
+      </div>
+    </form>
+
     {#each sections as section (section.key)}
       {@const entries = data.lists[section.key]}
       <section class="sender-section">

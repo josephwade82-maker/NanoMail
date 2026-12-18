@@ -370,7 +370,7 @@ async function restoreMaps() {
 // RSPAMD /checkv2 client
 // ---------------------------------------------------------------------------
 async function scanMessage({ raw, ip, from, to, helo, queueId, settingsId }) {
-  const headers = {
+  const headers = new Headers({
     Pass: 'All',
     Ip: ip,
     Hostname: helo,
@@ -378,10 +378,12 @@ async function scanMessage({ raw, ip, from, to, helo, queueId, settingsId }) {
     'MTA-Name': helo,
     'Queue-Id': queueId,
     From: from,
-    Rcpt: to,
     'Content-Type': 'application/octet-stream'
-  };
-  if (settingsId) headers['Settings-ID'] = settingsId;
+  });
+  for (const recipient of Array.isArray(to) ? to : [to]) {
+    if (recipient) headers.append('Rcpt', recipient);
+  }
+  if (settingsId) headers.set('Settings-ID', settingsId);
   const response = await fetch(checkv2Url, {
     method: 'POST',
     headers,
@@ -713,6 +715,7 @@ async function main() {
   const blacklistAddress = `nanomail-black-${runId}@blacklist.invalid`;
   const whitelistAddress = `nanomail-white-${runId}@whitelist.invalid`;
   const greylistAddress = `nanomail-grey-${runId}@greylist.invalid`;
+  const multiRecipient = `nanomail-multi-${runId}@${domain}`;
   const helo = `mx.${domain}`;
 
   await runSection('Health endpoint', async () => {
@@ -784,9 +787,24 @@ async function main() {
       queueId: `int-${runId}-black`
     };
     await addMapEntry(blacklistMap, recipient, blacklistAddress);
+    await addMapEntry(blacklistMap, multiRecipient, blacklistAddress);
+    await waitForSymbol(
+      { ...args, to: multiRecipient, queueId: `int-${runId}-black-multi-ready` },
+      'NANOMAIL_USER_BLACKLIST'
+    );
     const scan = await waitForSymbol(args, 'NANOMAIL_USER_BLACKLIST');
     const blacklistScore = symbolScore(getSymbol(scan, 'NANOMAIL_USER_BLACKLIST'));
     check(Math.abs(blacklistScore - 8) < 0.01, 'sender blacklist map adds NANOMAIL_USER_BLACKLIST with score 8', `score=${blacklistScore}`);
+    const multiScan = await waitForSymbol(
+      { ...args, to: [recipient, multiRecipient], queueId: `int-${runId}-black-multi` },
+      'NANOMAIL_USER_BLACKLIST'
+    );
+    const multiBlacklistScore = symbolScore(getSymbol(multiScan, 'NANOMAIL_USER_BLACKLIST'));
+    check(
+      Math.abs(multiBlacklistScore - 8) < 0.01 && String(multiScan.action || '').toLowerCase() !== 'reject',
+      'sender blacklist applies once to multiple matching recipients',
+      `score=${multiBlacklistScore} action=${formatDetail(multiScan.action)}`
+    );
     const otherRecipient = local === 'postmaster' ? `nanomail-other-${runId}@${domain}` : `postmaster@${domain}`;
     const otherScan = await scanMessage({ ...args, to: otherRecipient, queueId: `int-${runId}-black-other` });
     check(!getSymbol(otherScan, 'NANOMAIL_USER_BLACKLIST'), 'sender blacklist entry applies only to its mailbox');
@@ -821,10 +839,25 @@ async function main() {
       queueId: `int-${runId}-white`
     };
     await addMapEntry(whitelistMap, recipient, whitelistAddress);
+    await addMapEntry(whitelistMap, multiRecipient, whitelistAddress);
+    await waitForSymbol(
+      { ...args, to: multiRecipient, queueId: `int-${runId}-white-multi-ready` },
+      'NANOMAIL_USER_WHITELIST'
+    );
     const scan = await waitForSymbol(args, 'NANOMAIL_USER_WHITELIST');
     const whitelistScore = symbolScore(getSymbol(scan, 'NANOMAIL_USER_WHITELIST'));
     check(Math.abs(whitelistScore + 8) < 0.01, 'sender whitelist map adds NANOMAIL_USER_WHITELIST with score -8', `score=${whitelistScore}`);
     check(String(scan.action || '').toLowerCase() === 'no action', 'whitelisted sender is not routed to Junk', `action=${formatDetail(scan.action)}`);
+    const multiScan = await waitForSymbol(
+      { ...args, to: [recipient, multiRecipient], queueId: `int-${runId}-white-multi` },
+      'NANOMAIL_USER_WHITELIST'
+    );
+    const multiWhitelistScore = symbolScore(getSymbol(multiScan, 'NANOMAIL_USER_WHITELIST'));
+    check(
+      Math.abs(multiWhitelistScore + 8) < 0.01,
+      'sender whitelist applies once to multiple matching recipients',
+      `score=${multiWhitelistScore}`
+    );
 
     testMessages.push({ local, subject });
     const sent = await smtpSend({ port: smtpPort, helo, from: whitelistAddress, to: recipient, message });
@@ -855,9 +888,24 @@ async function main() {
       queueId: `int-${runId}-grey`
     };
     await addMapEntry(greylistMap, recipient, greylistAddress);
+    await addMapEntry(greylistMap, multiRecipient, greylistAddress);
+    await waitForSymbol(
+      { ...scanArgs, ip: '127.0.0.1', to: multiRecipient, queueId: `int-${runId}-grey-multi-ready` },
+      'NANOMAIL_USER_GREYLIST'
+    );
     const localScan = await waitForSymbol({ ...scanArgs, ip: '127.0.0.1' }, 'NANOMAIL_USER_GREYLIST');
     const greylistScore = symbolScore(getSymbol(localScan, 'NANOMAIL_USER_GREYLIST'));
     check(Math.abs(greylistScore - 4.5) < 0.01, 'sender greylist map adds NANOMAIL_USER_GREYLIST with score 4.5', `score=${greylistScore}`);
+    const multiScan = await waitForSymbol(
+      { ...scanArgs, ip: '127.0.0.1', to: [recipient, multiRecipient], queueId: `int-${runId}-grey-multi` },
+      'NANOMAIL_USER_GREYLIST'
+    );
+    const multiGreylistScore = symbolScore(getSymbol(multiScan, 'NANOMAIL_USER_GREYLIST'));
+    check(
+      Math.abs(multiGreylistScore - 4.5) < 0.01,
+      'sender greylist applies once to multiple matching recipients',
+      `score=${multiGreylistScore}`
+    );
 
     const existingKeys = await redisCommand('KEYS', '*');
     const before = new Set(Array.isArray(existingKeys) ? existingKeys : []);
@@ -907,7 +955,7 @@ async function main() {
       await fs.writeFile(tempVusers, `carol@${domain}\tvmail\noutsider@other.invalid\tvmail\n`);
       const mailboxes = ['alice', 'bob', 'carol', 'dave'].map((name) => `${name}@${domain}`);
       const fixtures = [
-        ['user-blacklist.map', `legacy-black-${runId}@legacy.invalid`],
+        ['user-blacklist.map', `legacy|black-${runId}@legacy.invalid`],
         ['user-greylist.map', `legacy-grey-${runId}@legacy.invalid`],
         ['user-whitelist.map', `legacy-white-${runId}@legacy.invalid`]
       ].map(([name, sender]) => ({
@@ -917,34 +965,38 @@ async function main() {
         original: `# Legacy fixture\n${sender}\n`
       }));
       for (const fixture of fixtures) await fs.writeFile(fixture.path, fixture.original);
-
-      await execFileAsync(process.execPath, [migrationScript], {
-        env: {
-          ...process.env,
-          SENDER_LISTS_DIR: tempMaps,
-          MAILDIR_ROOT: tempMaildir,
-          MAIL_DOMAIN: domain,
-          MAIL_USERS: 'dave',
-          MAIL_VUSERS_FILE: tempVusers
-        },
+      const migrationEnv = {
+        ...process.env,
+        SENDER_LISTS_DIR: tempMaps,
+        MAILDIR_ROOT: tempMaildir,
+        MAIL_DOMAIN: domain,
+        MAIL_USERS: 'dave',
+        MAIL_VUSERS_FILE: tempVusers
+      };
+      const runMigration = () => execFileAsync(process.execPath, [migrationScript], {
+        env: migrationEnv,
         timeout: waitTimeout
       });
+      await runMigration();
 
+      const migrated = [];
       for (const fixture of fixtures) {
         const mapText = await fs.readFile(fixture.path, 'utf8');
+        migrated.push({ fixture, mapText });
         const entries = mapText
           .split(/\r?\n/)
           .map((line) => line.replace(/#.*$/, '').trim().toLowerCase())
-          .filter(Boolean);
-        const expected = mailboxes.map((mailbox) => `${mailbox}|${fixture.sender}`);
-        const missing = expected.filter((entry) => !entries.includes(entry));
-        const reasons = [];
-        if (missing.length) reasons.push(`missing: ${missing.join(', ')}`);
-        if (entries.includes(fixture.sender)) reasons.push('legacy bare line remains');
+          .filter(Boolean)
+          .sort();
+        const expected = mailboxes
+          .map((mailbox) => `${mailbox}|${fixture.sender}`)
+          .sort();
+        const exact = entries.length === expected.length
+          && entries.every((entry, index) => entry === expected[index]);
         check(
-          reasons.length === 0,
+          exact,
           `legacy sender in ${fixture.name} migrates to every mailbox`,
-          reasons.join('; ')
+          exact ? '' : `got ${formatDetail(entries)}; expected ${formatDetail(expected)}`
         );
 
         const backupPath = `${fixture.path}.pre-mailbox-migration.bak`;
@@ -957,6 +1009,16 @@ async function main() {
             : 'backup content differs from the old map'
         );
       }
+
+      await runMigration();
+      let rerunUnchanged = true;
+      for (const { fixture, mapText } of migrated) {
+        const backupText = await fs.readFile(`${fixture.path}.pre-mailbox-migration.bak`, 'utf8').catch(() => null);
+        if (await fs.readFile(fixture.path, 'utf8') !== mapText || backupText !== fixture.original) {
+          rerunUnchanged = false;
+        }
+      }
+      check(rerunUnchanged, 'sender-list migration rerun keeps maps and backups unchanged');
     } finally {
       await fs.rm(migrationRoot, { recursive: true, force: true });
     }

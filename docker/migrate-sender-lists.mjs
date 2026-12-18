@@ -66,9 +66,26 @@ function strippedValue(line) {
   return (hash >= 0 ? line.slice(0, hash) : line).trim().toLowerCase();
 }
 
-function validSender(value) {
+function validAddress(value) {
   if (!value || value.length > 254 || !ADDRESS_RE.test(value)) return null;
   return value;
+}
+
+function classifyLine(line) {
+  const value = strippedValue(line);
+  if (!value) return { line, kind: 'other' };
+  const separator = value.indexOf('|');
+  if (separator > 0) {
+    const mailbox = value.slice(0, separator);
+    const sender = value.slice(separator + 1);
+    if (validAddress(mailbox)) {
+      return validAddress(sender)
+        ? { line, kind: 'composite', key: `${mailbox}|${sender}` }
+        : { line, kind: 'other' };
+    }
+  }
+  const sender = validAddress(value);
+  return sender ? { line, kind: 'legacy', sender } : { line, kind: 'other' };
 }
 
 async function atomicWrite(file, content, meta) {
@@ -102,38 +119,26 @@ async function migrateMap(file, mailboxes) {
   const lines = raw === '' ? [] : raw.replace(/\r\n?/g, '\n').split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
 
+  const parsed = lines.map(classifyLine);
   const seen = new Set();
-  let legacy = 0;
-  for (const line of lines) {
-    const value = strippedValue(line);
-    if (!value || !value.includes('|')) continue;
-    const separator = value.indexOf('|');
-    const mailbox = value.slice(0, separator);
-    const sender = value.slice(separator + 1);
-    if (mailbox && sender) seen.add(`${mailbox}|${sender}`);
+  for (const item of parsed) {
+    if (item.kind === 'composite') seen.add(item.key);
   }
 
   const next = [];
-  let added = 0;
-  for (const line of lines) {
-    const value = strippedValue(line);
-    if (!value || value.includes('|')) {
-      next.push(line);
-      continue;
-    }
-    const sender = validSender(value);
-    if (!sender) {
-      next.push(line);
+  let legacy = 0;
+  for (const item of parsed) {
+    if (item.kind !== 'legacy') {
+      next.push(item.line);
       continue;
     }
     legacy += 1;
     if (mailboxes.length === 0) continue;
     for (const mailbox of mailboxes) {
-      const key = `${mailbox}|${sender}`;
+      const key = `${mailbox}|${item.sender}`;
       if (seen.has(key)) continue;
       seen.add(key);
       next.push(key);
-      added += 1;
     }
   }
 
@@ -151,7 +156,7 @@ async function migrateMap(file, mailboxes) {
   const backup = `${file}.pre-mailbox-migration.bak`;
   await atomicWrite(backup, raw, meta);
   await atomicWrite(file, content, meta);
-  return { legacy, added, changed: true, backup };
+  return { legacy, changed: true, backup };
 }
 
 async function main() {
@@ -161,7 +166,7 @@ async function main() {
 
   for (const file of maps) {
     const result = await migrateMap(file, mailboxes);
-    if (!result || result.legacy === 0) continue;
+    if (result.legacy === 0) continue;
     if (!result.changed) {
       skippedLegacy += result.legacy;
       continue;

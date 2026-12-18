@@ -16,9 +16,13 @@ const FILES: Record<SenderList, string> = {
 const ADDRESS_RE =
   /^[a-z0-9.!$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
+function isAddress(value: string): boolean {
+  return value.length > 0 && value.length <= 254 && ADDRESS_RE.test(value);
+}
+
 export function normalizeSenderAddress(input: string): string | null {
   const addr = input.trim().toLowerCase();
-  if (!addr || addr.length > 254 || !ADDRESS_RE.test(addr)) return null;
+  if (!isAddress(addr)) return null;
   return addr;
 }
 
@@ -61,10 +65,10 @@ async function readEntries(list: SenderList): Promise<StoredEntry[]> {
     const value = line.replace(/#.*$/, '').trim().toLowerCase();
     if (!value) continue;
     const separator = value.indexOf('|');
-    if (separator <= 0 || separator === value.length - 1) continue;
+    if (separator <= 0) continue;
     const mailbox = value.slice(0, separator);
     const sender = value.slice(separator + 1);
-    if (!mailbox || !sender || !ADDRESS_RE.test(sender)) continue;
+    if (!isAddress(mailbox) || !isAddress(sender)) continue;
     const key = `${mailbox}|${sender}`;
     if (seen.has(key)) continue;
     seen.add(key);

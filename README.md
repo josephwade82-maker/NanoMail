@@ -232,6 +232,7 @@ Configuration lives in `docker/rspamd/local.d/` and is copied to `/etc/rspamd/lo
   - `user-greylist.map`: adds score `4.5`. This reaches the greylist action threshold (4) and stays below the add-header threshold (6), so the greylist module delays the first contact and accepts the message when the sender retries. Other spam checks can still push the score to Junk or reject.
   - `user-whitelist.map`: subtracts score `8`, like the domain whitelist. All spam checks still run, so a spoofed sender address cannot skip them, and strong spam signals can still send the message to Junk or reject it.
   - An address is on only one list at a time. The webmail rewrites the map files atomically and RSPAMD reloads them when they change.
+  - RSPAMD scores each message once. When one message has several recipients and one matches an entry, that list's score applies once to the whole message.
   - At startup, the entrypoint migrates legacy map lines that contain only a sender address. It adds that sender for every existing mailbox (`mailbox@MAIL_DOMAIN|sender`), saves the old map as `<map>.pre-mailbox-migration.bak`, and replaces the map atomically. If no mailbox exists yet, it keeps the legacy lines and tries again on the next start.
 - **Bayes learning**: the default RSPAMD `bayes` classifier uses the local Redis on the `rspamddb` volume. In the message view, **Report spam** in Inbox trains the raw message as spam and moves it to `.Junk`; **Not spam** in Junk trains it as ham and moves it to Inbox. The webmail sends the raw Maildir message to RSPAMD's loopback controller (`/learnspam` or `/learnham` on `127.0.0.1:11334`) with `Learn-Type: bulk`. If training fails, the message stays in its folder. A message already learned in the same class (HTTP 208) or skipped by RSPAMD for too few tokens (HTTP 204) is accepted, so the message still moves and a retry after a move error is safe. RSPAMD's default `min_learns = 200` starts Bayes scoring after at least 200 spam learns and 200 ham learns. **Move to Inbox** moves a message without training.
 - **Automatic updates** (`rspamd-update.sh`): runs at start and every `RSPAMD_UPDATE_INTERVAL` seconds (default 6 hours). It downloads the URLs in `RSPAMD_BLACKLIST_URLS` and `RSPAMD_WHITELIST_URLS` (comma-separated, plain text, one domain per line), checks size, replaces the map atomically, and RSPAMD reloads the changed map. If a download fails, the previous map is kept.
@@ -312,7 +313,8 @@ It waits for the container health endpoint, then runs the checks inside the `mai
 - The `/healthz` endpoint returns `200` with webmail, maildir, Redis, RSPAMD and OpenSMTPD all ok.
 - A normal inbound message is delivered to Inbox without `X-Spam: yes` and is not in Junk.
 - A blacklisted sender gets `X-Spam: yes` and is delivered to `.Junk`, not Inbox.
-- Spam scores from the sender lists are correct: blacklist `+8`, whitelist `-8` and greylist `4.5`; a whitelisted sender stays in Inbox.
+- Spam scores from the sender lists are correct: blacklist `+8`, whitelist `-8` and greylist `4.5`; a whitelisted sender stays in Inbox. Entries apply only to their mailbox and count once for a message with multiple matching recipients.
+- Legacy sender list entries migrate to every mailbox, and each old map is saved as a backup.
 - Greylisting delays the first contact from a new external sender and accepts the retry after the timeout.
 - Mail sent through the internal relay gets a `DKIM-Signature` for `MAIL_DOMAIN` (selector `mail`, `rsa-sha256`), and the signature verifies against `dkim-value.txt`.
 
@@ -327,7 +329,7 @@ docker compose up -d --build
 ./scripts/integration-test.sh
 ```
 
-The script runs inside the `mailserver` container and exits non-zero when a check fails. It runs the same checks as the smoke test: health endpoint, normal Inbox delivery, Junk routing, sender lists, greylisting and DKIM signing.
+The script runs inside the `mailserver` container and exits non-zero when a check fails. It runs the same checks as the smoke test: health endpoint, normal Inbox delivery, Junk routing, sender lists, legacy migration with backups, greylisting and DKIM signing.
 
 The script uses the first local address in `/etc/smtpd/vusers` (or `NANOMAIL_TEST_RECIPIENT`) and cleans up its temporary sender-list entries, test messages and Redis greylist records when it finishes. It simulates an external sender IP through RSPAMD's `/checkv2` API for the greylisting check, because container network addresses are private and RSPAMD skips greylisting for local networks.
 

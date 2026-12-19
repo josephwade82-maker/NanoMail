@@ -96,12 +96,16 @@ function attachmentPart(filename, data, contentType = 'application/octet-stream'
   };
 }
 
-function multipartMessage(parts, boundary = 'nanomail-limit-boundary') {
+function multipartMessage(
+  parts,
+  boundary = 'nanomail-limit-boundary',
+  date = 'Tue, 01 Dec 2026 10:00:00 +0000'
+) {
   const lines = [
     'From: Alice <alice@example.com>',
     'To: Bob <bob@example.com>',
     'Subject: Multipart limit test',
-    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
+    `Date: ${date}`,
     'Message-ID: <multipart-limit@example.com>',
     'MIME-Version: 1.0',
     `Content-Type: multipart/mixed; boundary="${boundary}"`,
@@ -256,11 +260,10 @@ beforeEach(async () => {
   await fs.mkdir(path.join(root, LOCAL, 'cur'), { recursive: true });
 });
 
-test('300-message listing cap selects candidates by file time, sorts by Date, and falls back to a duplicate Maildir copy', async () => {
+test('300-message listing cap selects candidates by message Date and falls back to a duplicate Maildir copy', async () => {
   setLimits({ messageSize: '64K' });
   const total = 350;
   const cap = 300;
-  const selectedStart = total - cap;
   const duplicateIndex = 250;
   const baseTime = Date.UTC(2026, 0, 1, 12, 0, 0);
   const minute = 60000;
@@ -278,8 +281,8 @@ test('300-message listing cap selects candidates by file time, sorts by Date, an
       const subject = `Bulk message ${index}`;
       const body = `Body for bulk message ${index}`;
       if (index === duplicateIndex) {
-        // The newer copy is too large. Make the valid copy older than every
-        // other file so the failed copy's time must select this group.
+        // The newer file-time copy is too large, so validation and summaries
+        // must fall back to the older valid copy for the same group.
         const broken = Buffer.concat([
           Buffer.from(
             simpleMessage({
@@ -323,12 +326,9 @@ test('300-message listing cap selects candidates by file time, sorts by Date, an
     fs.open = originalOpen;
   }
 
-  // File time selects the newest 300 groups, 50..349. They have the newest
-  // Date headers only in reverse, so Date sorting must flip their order.
-  const expectedIds = Array.from(
-    { length: cap },
-    (_, offset) => idFor(offset + selectedStart)
-  );
+  // Message Date selects the newest 300 groups, 0..299, even though file time
+  // runs in the opposite direction.
+  const expectedIds = Array.from({ length: cap }, (_, offset) => idFor(offset));
   assert.equal(listed.length, cap);
   assert.deepEqual(listed.map((entry) => entry.id), expectedIds);
 
@@ -339,7 +339,7 @@ test('300-message listing cap selects candidates by file time, sorts by Date, an
   for (const name of opened) {
     openCounts.set(name, (openCounts.get(name) ?? 0) + 1);
   }
-  for (let index = 0; index < selectedStart; index += 1) {
+  for (let index = cap; index < total; index += 1) {
     assert.equal(
       openCounts.get(idFor(index)),
       1,
@@ -358,6 +358,115 @@ test('300-message listing cap selects candidates by file time, sorts by Date, an
   const duplicate = listed.find((entry) => entry.id === duplicateId);
   assert.equal(duplicate?.subject, `Bulk message ${duplicateIndex}`);
   assert.equal(duplicate?.snippet, `Body for bulk message ${duplicateIndex}`);
+});
+
+test('mailbox pages, markers, ranges, and rows follow message Date over file time', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 1, 2, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+  const ids = Array.from(
+    { length: total },
+    (_, index) => `date-order-${String(index).padStart(3, '0')}`
+  );
+  await Promise.all(
+    ids.map(async (id, index) => {
+      const date = new Date(baseTime + index * minute);
+      const fileTime = new Date(baseTime - index * minute);
+      await writeMessage(
+        id,
+        simpleMessage({
+          subject: `Date order ${index}`,
+          body: `Body ${index}`,
+          date: date.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, id), fileTime, fileTime);
+    })
+  );
+
+  const page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(page1.total, total);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page1.messages[0].id, ids[649]);
+  assert.equal(page1.messages[299].id, ids[350]);
+  assert.equal(page1.rangeStart, 1);
+  assert.equal(page1.rangeEnd, 300);
+  assert.ok(page1.snapshot);
+  assert.ok(page1.olderMarker);
+
+  const deletedId = ids[500];
+  await fs.rm(path.join(curDir, deletedId));
+  await writeMessage(
+    'date-order-new',
+    simpleMessage({
+      subject: 'Newest date, oldest file',
+      body: 'Body for arrival',
+      date: new Date(baseTime + total * minute).toUTCString()
+    }),
+    'cur'
+  );
+  await fs.utimes(
+    path.join(curDir, 'date-order-new'),
+    new Date(baseTime - total * minute),
+    new Date(baseTime - total * minute)
+  );
+
+  const page2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(page1.snapshot)}&olderThan=${encodeURIComponent(page1.olderMarker)}`
+    )
+  });
+  assert.equal(page2.total, total - 1);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 3);
+  assert.equal(page2.messages.length, 300);
+  assert.equal(page2.messages[0].id, ids[349]);
+  assert.equal(page2.messages[299].id, ids[50]);
+  assert.equal(page2.messages.some((entry) => entry.id === deletedId), false);
+  assert.equal(page2.messages.some((entry) => entry.id === 'date-order-new'), false);
+  assert.equal(page2.rangeStart, 300);
+  assert.equal(page2.rangeEnd, 599);
+  assert.ok(page2.olderMarker);
+
+  const page3 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    3,
+    page1.snapshot,
+    page2.olderMarker
+  );
+  assert.equal(page3.total, total - 1);
+  assert.equal(page3.page, 3);
+  assert.equal(page3.messages.length, 50);
+  assert.equal(page3.messages[0].id, ids[49]);
+  assert.equal(page3.messages[49].id, ids[0]);
+  assert.equal(page3.rangeStart, 600);
+  assert.equal(page3.rangeEnd, 649);
+  assert.ok(page3.newerMarker);
+
+  const backToPage2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(page1.snapshot)}&newerThan=${encodeURIComponent(page3.newerMarker)}`
+    )
+  });
+  assert.equal(backToPage2.page, 2);
+  assert.equal(backToPage2.total, total - 1);
+  assert.equal(backToPage2.rangeStart, 300);
+  assert.equal(backToPage2.rangeEnd, 599);
+  assert.deepEqual(
+    backToPage2.messages.map((entry) => entry.id),
+    page2.messages.map((entry) => entry.id)
+  );
+
+  const fresh = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(fresh.total, total);
+  assert.equal(fresh.messages[0].id, 'date-order-new');
+  assert.equal(fresh.messages.some((entry) => entry.id === deletedId), false);
 });
 
 test('mailbox pages reach messages past the 300 cap and report the real total', async () => {
@@ -1918,7 +2027,8 @@ test('large multipart messages on unopened pages scan boundaries in chunks', asy
     validName,
     multipartMessage(
       [textPart('v'.repeat(20 * 1024)), textPart('w'.repeat(20 * 1024))],
-      'large-valid-boundary'
+      'large-valid-boundary',
+      validStamp.toUTCString()
     ),
     'cur'
   );
@@ -1935,7 +2045,8 @@ test('large multipart messages on unopened pages scan boundaries in chunks', asy
         textPart('third'),
         textPart('z'.repeat(60 * 1024))
       ],
-      'large-invalid-boundary'
+      'large-invalid-boundary',
+      invalidStamp.toUTCString()
     ),
     'cur'
   );
@@ -2001,9 +2112,9 @@ test('large multipart messages on unopened pages scan boundaries in chunks', asy
   assert.equal(page2.page, 2);
   assert.equal(page2.totalPages, 2);
   assert.equal(page2.messages.length, 51);
-  assert.equal(page2.messages[0].id, 'large-valid-multipart');
-  assert.equal(page2.messages[1].id, ids[49]);
-  assert.equal(page2.messages[50].id, ids[0]);
+  assert.equal(page2.messages[0].id, ids[49]);
+  assert.equal(page2.messages[49].id, ids[0]);
+  assert.equal(page2.messages[50].id, 'large-valid-multipart');
   assert.equal(page2.messages.some((entry) => entry.id === 'large-invalid-multipart'), false);
 });
 

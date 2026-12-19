@@ -29,7 +29,7 @@ const EMPTY_BUFFER = Buffer.alloc(0);
 const LIST_LIMIT = 300;
 const LIST_CACHE_MAX_ENTRIES = 64;
 const SUMMARY_CACHE_MAX_ENTRIES = 4096;
-const VALIDATION_CACHE_VERSION = 1;
+const VALIDATION_CACHE_VERSION = 2;
 const VALIDATION_CACHE_DIR = '.nanomail-cache';
 const HEADER_CHUNK_SIZE = 256;
 const MIME_HEADER_LIMIT = 32 * 1024;
@@ -626,6 +626,11 @@ function makeSnippet(parsed: ParsedMail): string {
   return source.replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 
+function messageDateMs(headers: RawHeader[], fallbackTime: number): number {
+  const dateMs = Date.parse(getHeader(headers, 'date'));
+  return Number.isNaN(dateMs) ? fallbackTime : dateMs;
+}
+
 function summarize(
   id: string,
   rawLength: number,
@@ -634,8 +639,7 @@ function summarize(
   fallbackTime: number
 ): MailSummary {
   const headers = parsed.headers;
-  let dateMs = Date.parse(getHeader(headers, 'date'));
-  if (Number.isNaN(dateMs)) dateMs = fallbackTime;
+  const dateMs = messageDateMs(headers, fallbackTime);
   return {
     id,
     from: decodeWords(getHeader(headers, 'from') || '(unknown sender)').replace(/\s+/g, ' ').trim(),
@@ -1028,27 +1032,34 @@ async function validateMultipartBody(
 // Single-part messages can be checked from their headers without reading the
 // body. Multipart messages scan boundary lines in chunks and stop when the part
 // limit is exceeded, without loading the whole message into memory.
-async function validateMessageCopy(filePath: string): Promise<boolean> {
+interface CopyValidation {
+  valid: boolean;
+  dateMs: number;
+}
+
+async function validateMessageCopy(filePath: string): Promise<CopyValidation> {
   const limit = maxMessageBytes();
   const handle = await fs.open(filePath, 'r');
   try {
     const stat = await handle.stat();
-    if (stat.size > limit) return false;
+    if (stat.size > limit) return { valid: false, dateMs: 0 };
     const header = await readHeaderBlock(handle, stat.size);
-    if (!header) return false;
+    if (!header) return { valid: false, dateMs: 0 };
     const headerText = header.toString('latin1');
     const separator = headerSeparator(headerText);
     const headers = parseHeaderBlock(separator ? headerText.slice(0, separator.index) : headerText);
+    const dateMs = messageDateMs(headers, stat.mtimeMs);
     const boundary = multipartBoundaryFromHeaders(headers);
-    if (!boundary) return true;
-    if (!separator) return true;
-    return await validateMultipartBody(
+    if (!boundary) return { valid: true, dateMs };
+    if (!separator) return { valid: true, dateMs };
+    const valid = await validateMultipartBody(
       handle,
       boundary,
       header.subarray(separator.end),
       header.length,
       stat.size
     );
+    return { valid, dateMs: valid ? dateMs : 0 };
   } finally {
     await handle.close();
   }
@@ -1067,6 +1078,7 @@ interface MessageGroup {
   base: string;
   copies: MessageCopy[];
   newestMtime: number;
+  dateMs: number;
 }
 
 interface IndexedMessageGroup extends MessageGroup {
@@ -1076,6 +1088,7 @@ interface IndexedMessageGroup extends MessageGroup {
 interface GroupUnreadOverride {
   signature: string;
   unread: boolean;
+  dateMs: number;
 }
 
 interface MailboxIndex {
@@ -1107,6 +1120,7 @@ interface SavedValidationEntry {
   signature: string;
   valid: boolean;
   unread?: boolean;
+  dateMs?: number;
 }
 
 function validationCachePath(dir: string): string {
@@ -1143,6 +1157,7 @@ async function readSavedValidation(
         signature?: unknown;
         valid?: unknown;
         unread?: unknown;
+        dateMs?: unknown;
       };
       if (
         typeof entry.base !== 'string' ||
@@ -1154,8 +1169,18 @@ async function readSavedValidation(
         continue;
       }
       if (entry.valid === true) {
-        if (typeof entry.unread !== 'boolean') continue;
-        unreadOverrides.set(entry.base, { signature: entry.signature, unread: entry.unread });
+        if (
+          typeof entry.unread !== 'boolean' ||
+          typeof entry.dateMs !== 'number' ||
+          !Number.isFinite(entry.dateMs)
+        ) {
+          continue;
+        }
+        unreadOverrides.set(entry.base, {
+          signature: entry.signature,
+          unread: entry.unread,
+          dateMs: entry.dateMs
+        });
       } else if (entry.valid === false) {
         invalid.set(entry.base, entry.signature);
       }
@@ -1179,7 +1204,8 @@ async function saveMailboxValidation(dir: string, entry: MailboxIndex): Promise<
         base: group.base,
         signature: group.signature,
         valid: true,
-        unread: override.unread
+        unread: override.unread,
+        dateMs: override.dateMs
       });
     }
   }
@@ -1279,17 +1305,17 @@ export function parsePageParam(value: string | null): number {
 }
 
 interface PagePosition {
-  newestMtime: number;
+  dateMs: number;
   base: string;
 }
 
 function compareGroupOrder(a: PagePosition, b: PagePosition): number {
-  if (a.newestMtime !== b.newestMtime) return b.newestMtime - a.newestMtime;
+  if (a.dateMs !== b.dateMs) return b.dateMs - a.dateMs;
   return a.base === b.base ? 0 : a.base < b.base ? 1 : -1;
 }
 
 function encodePagePosition(position: PagePosition): string {
-  return Buffer.from(JSON.stringify([position.newestMtime, position.base]), 'utf8').toString(
+  return Buffer.from(JSON.stringify([position.dateMs, position.base]), 'utf8').toString(
     'base64url'
   );
 }
@@ -1307,7 +1333,7 @@ function parsePagePosition(value: string | null): PagePosition | null {
       parsed[1].length > 0 &&
       parsed[1].length <= 512
     ) {
-      return { newestMtime: parsed[0], base: parsed[1] };
+      return { dateMs: parsed[0], base: parsed[1] };
     }
   } catch {
     // Ignore a malformed marker and use the live mailbox order.
@@ -1434,14 +1460,16 @@ async function validateMailboxGroups(
       if (!group) return;
       const eligible = group.copies.filter((copy) => copy.size <= maxBytes);
       let unread: boolean | null = null;
+      let dateMs: number | null = null;
       let transientFailure = false;
       for (const copy of eligible) {
         try {
-          const valid = await retryTransientRead(() =>
+          const checked = await retryTransientRead(() =>
             withMailReadSlot(() => validateMessageCopy(copy.filePath))
           );
-          if (valid) {
+          if (checked.valid) {
             unread = isUnreadCopy(copy);
+            dateMs = checked.dateMs;
             break;
           }
         } catch (err) {
@@ -1458,8 +1486,13 @@ async function validateMailboxGroups(
           unreadOverrides.delete(group.base);
         }
       } else {
+        group.dateMs = dateMs ?? group.newestMtime;
         invalid.delete(group.base);
-        unreadOverrides.set(group.base, { signature: group.signature, unread });
+        unreadOverrides.set(group.base, {
+          signature: group.signature,
+          unread,
+          dateMs: group.dateMs
+        });
       }
     }
   });
@@ -1480,36 +1513,47 @@ async function readMailboxIndex(
     const group = groups.get(base);
     if (group) {
       group.copies.push(file);
-      if (file.mtimeMs > group.newestMtime) group.newestMtime = file.mtimeMs;
+      if (file.mtimeMs > group.newestMtime) {
+        group.newestMtime = file.mtimeMs;
+        group.dateMs = file.mtimeMs;
+      }
     } else {
-      groups.set(base, { base, copies: [file], newestMtime: file.mtimeMs });
+      groups.set(base, {
+        base,
+        copies: [file],
+        newestMtime: file.mtimeMs,
+        dateMs: file.mtimeMs
+      });
     }
   }
-  const sortedGroups: IndexedMessageGroup[] = [...groups.values()]
-    .map((group) => ({ ...group, signature: groupSignature(group) }))
-    .sort(compareGroupOrder);
+  const indexedGroups: IndexedMessageGroup[] = [...groups.values()].map((group) => ({
+    ...group,
+    signature: groupSignature(group)
+  }));
   const invalid = new Map<string, string>();
   const unreadOverrides = new Map<string, GroupUnreadOverride>();
   const seed = previous && previous.validationKey === validationKey ? previous : saved;
   if (seed) {
-    for (const group of sortedGroups) {
+    for (const group of indexedGroups) {
       if (seed.invalid.get(group.base) === group.signature) {
         invalid.set(group.base, group.signature);
       }
       const override = seed.unreadOverrides.get(group.base);
       if (override?.signature === group.signature) {
         unreadOverrides.set(group.base, override);
+        group.dateMs = override.dateMs;
       }
     }
   }
-  const pending = sortedGroups.filter((group) =>
+  const pending = indexedGroups.filter((group) =>
     groupNeedsValidation(invalid, unreadOverrides, group)
   );
   await validateMailboxGroups(pending, invalid, unreadOverrides, maxMessageBytes());
+  indexedGroups.sort(compareGroupOrder);
   const entry: MailboxIndex = {
     fingerprint: listing.fingerprint,
     validationKey,
-    groups: sortedGroups,
+    groups: indexedGroups,
     invalid,
     unreadOverrides
   };
@@ -1568,7 +1612,7 @@ export async function listMailboxPage(
   const requestedKey = parsePagePosition(requestedSnapshot);
   const snapshotKey =
     requestedKey ??
-    (groups[0] ? { newestMtime: groups[0].newestMtime, base: groups[0].base } : null);
+    (groups[0] ? { dateMs: groups[0].dateMs, base: groups[0].base } : null);
   const snapshot = requestedKey
     ? requestedSnapshot
     : snapshotKey
@@ -1668,7 +1712,7 @@ export async function listMailboxPage(
               from: '(unknown sender)',
               to: '',
               subject: '(message temporarily unavailable)',
-              date: new Date(candidate.newestMtime).toISOString(),
+              date: new Date(candidate.dateMs).toISOString(),
               snippet: '',
               unread,
               size: copy?.size ?? 0
@@ -1685,7 +1729,8 @@ export async function listMailboxPage(
         index.invalid.delete(candidate.base);
         index.unreadOverrides.set(candidate.base, {
           signature: candidate.signature,
-          unread: summary.unread
+          unread: summary.unread,
+          dateMs: candidate.dateMs
         });
       }
     });
@@ -1731,8 +1776,8 @@ export async function listMailboxPage(
   }
   const total = readablePosition;
   const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
-
-  messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  const orderByBase = new Map(groups.map((group, index) => [group.base, index]));
+  messages.sort((a, b) => (orderByBase.get(a.id) ?? 0) - (orderByBase.get(b.id) ?? 0));
   return {
     messages,
     total,

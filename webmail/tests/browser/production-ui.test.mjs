@@ -499,14 +499,27 @@ test('production inbox hides the pager at exactly 300 messages and shows it at 3
     await page.getByText('Showing 1–300 of 301', { exact: true }).waitFor();
     assert.equal(await page.locator('.list .row').count(), 300);
     const older = page.getByRole('link', { name: 'Load older', exact: true });
+    const olderHref = await older.getAttribute('href');
     assert.match(
-      (await older.getAttribute('href')) ?? '',
+      olderHref ?? '',
       /^\/inbox\?page=2&snapshot=[A-Za-z0-9_-]+&olderThan=[A-Za-z0-9_-]+$/
     );
     await older.click();
     await page.waitForURL(/\/inbox\?page=2&snapshot=[A-Za-z0-9_-]+&olderThan=[A-Za-z0-9_-]+$/);
     await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
     await page.getByText('Showing 301–301 of 301', { exact: true }).waitFor();
+    await page.getByText(oldestSubject, { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 1);
+    assert.equal(
+      await page.getByRole('link', { name: 'Newer', exact: true }).getAttribute('href'),
+      '/inbox'
+    );
+    assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+
+    await fs.rm(path.join(curDir, 'boundary-000:2,S'), { force: true });
+    await page.goto(`${baseUrl}${olderHref}`, { waitUntil: 'networkidle' });
+    await page.locator('.topbar .count', { hasText: '300 messages' }).waitFor();
+    await page.getByText('Showing 300–300 of 300', { exact: true }).waitFor();
     await page.getByText(oldestSubject, { exact: true }).waitFor();
     assert.equal(await page.locator('.list .row').count(), 1);
     assert.equal(

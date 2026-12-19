@@ -8,12 +8,13 @@
     emptyTitle: string;
     emptyText: string;
     page: number;
-    pageSize: number;
     total: number;
     totalPages: number;
     snapshot: string | null;
     olderMarker: string | null;
     newerMarker: string | null;
+    rangeStart: number;
+    rangeEnd: number;
   }
 
   let {
@@ -22,12 +23,13 @@
     emptyTitle,
     emptyText,
     page,
-    pageSize,
     total,
     totalPages,
     snapshot,
     olderMarker,
-    newerMarker
+    newerMarker,
+    rangeStart,
+    rangeEnd
   }: Props = $props();
 
   const basePath = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
@@ -45,8 +47,6 @@
     `${basePath}?page=${page + 1}${snapshotQuery}${olderQuery}`
   );
   const hasPager = $derived(page > 1 || totalPages > 1);
-  const rangeEnd = $derived(Math.min(total, (page - 1) * pageSize + messages.length));
-  const rangeStart = $derived(Math.max(1, rangeEnd - messages.length + 1));
 </script>
 
 {#if messages.length === 0}

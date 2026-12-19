@@ -26,11 +26,12 @@
     emptyTitle="Nothing sent yet"
     emptyText="Messages you send from this webmail will be saved here."
     page={data.page}
-    pageSize={data.pageSize}
     total={data.total}
     totalPages={data.totalPages}
     snapshot={data.snapshot}
     olderMarker={data.olderMarker}
     newerMarker={data.newerMarker}
+    rangeStart={data.rangeStart}
+    rangeEnd={data.rangeEnd}
   />
 </div>

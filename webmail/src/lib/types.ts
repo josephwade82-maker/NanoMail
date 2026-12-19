@@ -31,6 +31,8 @@ export interface MailboxPage {
   snapshot: string | null;
   olderMarker: string | null;
   newerMarker: string | null;
+  rangeStart: number;
+  rangeEnd: number;
 }
 
 export interface MailAttachment {

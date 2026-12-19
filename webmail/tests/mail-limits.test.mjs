@@ -613,7 +613,9 @@ test('empty folders return an empty first page for Inbox, Junk, and Sent', async
         totalPages: 1,
         snapshot: null,
         olderMarker: null,
-        newerMarker: null
+        newerMarker: null,
+        rangeStart: 0,
+        rangeEnd: 0
       });
     }
     const loaded = await route.load({
@@ -629,7 +631,9 @@ test('empty folders return an empty first page for Inbox, Junk, and Sent', async
       totalPages: 1,
       snapshot: null,
       olderMarker: null,
-      newerMarker: null
+      newerMarker: null,
+      rangeStart: 0,
+      rangeEnd: 0
     });
   }
 });
@@ -872,6 +876,8 @@ test('page markers keep later pages stable after an earlier inbox message is del
   assert.equal(loadedPage2.messages[0].id, ids[349]);
   assert.equal(loadedPage2.messages[299].id, ids[50]);
   assert.equal(loadedPage2.messages.some((entry) => entry.id === deletedId), false);
+  assert.equal(loadedPage2.rangeStart, 300);
+  assert.equal(loadedPage2.rangeEnd, 599);
 
   assert.equal(typeof loadedPage2.olderMarker, 'string');
   const page3 = await mail.listMailboxPage(
@@ -887,6 +893,8 @@ test('page markers keep later pages stable after an earlier inbox message is del
   assert.equal(page3.messages.length, 50);
   assert.equal(page3.messages[0].id, ids[49]);
   assert.equal(page3.messages[49].id, ids[0]);
+  assert.equal(page3.rangeStart, 600);
+  assert.equal(page3.rangeEnd, 649);
   assert.equal(typeof page3.newerMarker, 'string');
 
   const combined = [...first.messages, ...loadedPage2.messages, ...page3.messages]
@@ -902,6 +910,8 @@ test('page markers keep later pages stable after an earlier inbox message is del
     )
   });
   assert.equal(backToPage2.page, 2);
+  assert.equal(backToPage2.rangeStart, 300);
+  assert.equal(backToPage2.rangeEnd, 599);
   assert.equal(backToPage2.messages.length, 300);
   assert.deepEqual(
     backToPage2.messages.map((entry) => entry.id),
@@ -930,6 +940,45 @@ test('page markers keep later pages stable after an earlier inbox message is del
     refreshedPage2.messages.some((entry) => refreshedPage1Ids.has(entry.id)),
     false
   );
+});
+
+test('anchored page stays reachable when earlier deletes shrink the mailbox to one page', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 301;
+  const baseTime = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-shrink',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(first.messages.length, 300);
+  assert.equal(typeof first.snapshot, 'string');
+  assert.equal(typeof first.olderMarker, 'string');
+  const snapshot = first.snapshot;
+  const olderMarker = first.olderMarker;
+  assert.ok(snapshot);
+  assert.ok(olderMarker);
+
+  await fs.rm(path.join(root, LOCAL, 'cur', `${ids[150]}:2,S`));
+
+  const page2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(snapshot)}&olderThan=${encodeURIComponent(olderMarker)}`
+    )
+  });
+  assert.equal(page2.total, total - 1);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 1);
+  assert.equal(page2.messages.length, 1);
+  assert.equal(page2.messages[0].id, ids[0]);
+  assert.equal(page2.rangeStart, 300);
+  assert.equal(page2.rangeEnd, 300);
+  assert.equal(typeof page2.newerMarker, 'string');
 });
 
 test('page markers keep later pages stable after an earlier junk message is moved', async () => {

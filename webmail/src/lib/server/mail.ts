@@ -1579,13 +1579,12 @@ export async function listMailboxPage(
     : groups;
   const knownTotal = visibleGroups.length;
   const knownTotalPages = Math.max(1, Math.ceil(knownTotal / LIST_LIMIT));
-  const page = Math.min(
-    Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1,
-    knownTotalPages
-  );
   const olderKey = parsePagePosition(requestedOlderThan);
   const newerKey = parsePagePosition(requestedNewerThan);
   const hasMarker = olderKey !== null || newerKey !== null;
+  const requested =
+    Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const page = hasMarker ? requested : Math.min(requested, knownTotalPages);
   const candidates = hasMarker
     ? visibleGroups.filter(
         (group) =>
@@ -1710,12 +1709,18 @@ export async function listMailboxPage(
     lastIncluded = group;
   }
 
-  const total = Math.max(0, knownTotal - skippedBases.size);
-  const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
   let totalUnread = 0;
+  let readablePosition = 0;
+  let rangeStart = 0;
+  let rangeEnd = 0;
   for (const group of visibleGroups) {
     if (skippedBases.has(group.base) || index.invalid.get(group.base) === group.signature) {
       continue;
+    }
+    readablePosition += 1;
+    if (includedBases.has(group.base)) {
+      if (rangeStart === 0) rangeStart = readablePosition;
+      rangeEnd = readablePosition;
     }
     const override = index.unreadOverrides.get(group.base);
     if (override?.signature === group.signature) {
@@ -1724,6 +1729,8 @@ export async function listMailboxPage(
       totalUnread += 1;
     }
   }
+  const total = readablePosition;
+  const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
 
   messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
   return {
@@ -1735,7 +1742,9 @@ export async function listMailboxPage(
     totalPages,
     snapshot,
     olderMarker: lastIncluded ? encodePagePosition(lastIncluded) : null,
-    newerMarker: firstIncluded ? encodePagePosition(firstIncluded) : null
+    newerMarker: firstIncluded ? encodePagePosition(firstIncluded) : null,
+    rangeStart,
+    rangeEnd
   };
 }
 

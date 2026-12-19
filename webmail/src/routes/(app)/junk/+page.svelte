@@ -35,11 +35,12 @@
     emptyTitle="No junk mail"
     emptyText="Messages marked as spam will appear here."
     page={data.page}
-    pageSize={data.pageSize}
     total={data.total}
     totalPages={data.totalPages}
     snapshot={data.snapshot}
     olderMarker={data.olderMarker}
     newerMarker={data.newerMarker}
+    rangeStart={data.rangeStart}
+    rangeEnd={data.rangeEnd}
   />
 </div>

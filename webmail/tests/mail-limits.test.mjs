@@ -1098,6 +1098,159 @@ test('backward page markers do not repeat a message after a middle-page delete',
   assert.equal(new Set(combined.map((entry) => entry.id)).size, total - 1);
 });
 
+test('page bounds stay exact through backward and forward navigation after a middle-page delete', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 950;
+  const baseTime = Date.UTC(2026, 10, 3, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-bounds',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const page2 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    2,
+    first.snapshot,
+    first.olderMarker
+  );
+  const page3 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    3,
+    first.snapshot,
+    page2.olderMarker
+  );
+  const page4 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    4,
+    first.snapshot,
+    page3.olderMarker
+  );
+  assert.equal(page4.messages.length, 50);
+  assert.equal(page4.messages[0].id, ids[49]);
+  assert.equal(page4.messages[49].id, ids[0]);
+
+  await fs.rm(path.join(root, LOCAL, 'cur', `${ids[500]}:2,S`));
+
+  const backToPage3 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=3&snapshot=${encodeURIComponent(first.snapshot)}&newerThan=${encodeURIComponent(page4.newerMarker)}`
+    )
+  });
+  assert.equal(backToPage3.total, total - 1);
+  assert.equal(backToPage3.page, 3);
+  assert.equal(backToPage3.messages.length, 300);
+  assert.equal(backToPage3.messages[0].id, ids[349]);
+  assert.equal(backToPage3.messages[299].id, ids[50]);
+  assert.equal(backToPage3.rangeStart, 600);
+  assert.equal(backToPage3.rangeEnd, 899);
+
+  const backToPage2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(first.snapshot)}&newerThan=${encodeURIComponent(backToPage3.newerMarker)}`
+    )
+  });
+  assert.equal(backToPage2.total, total - 1);
+  assert.equal(backToPage2.page, 2);
+  assert.equal(backToPage2.messages.length, 299);
+  assert.equal(backToPage2.messages[0].id, ids[649]);
+  assert.equal(backToPage2.messages[298].id, ids[350]);
+  assert.equal(backToPage2.messages.some((entry) => entry.id === ids[500]), false);
+  assert.equal(backToPage2.messages.some((entry) => entry.id === ids[650]), false);
+  assert.equal(backToPage2.rangeStart, 301);
+  assert.equal(backToPage2.rangeEnd, 599);
+
+  const forwardToPage3 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=3&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(backToPage2.olderMarker)}`
+    )
+  });
+  assert.equal(forwardToPage3.total, total - 1);
+  assert.equal(forwardToPage3.page, 3);
+  assert.equal(forwardToPage3.rangeStart, 600);
+  assert.equal(forwardToPage3.rangeEnd, 899);
+  assert.deepEqual(
+    forwardToPage3.messages.map((entry) => entry.id),
+    backToPage3.messages.map((entry) => entry.id)
+  );
+});
+
+test('anchored pages past the real page count are clamped', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 10, 4, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-clamp',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const page2 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    2,
+    first.snapshot,
+    first.olderMarker
+  );
+
+  const loaded = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=99&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(page2.olderMarker)}`
+    )
+  });
+  assert.equal(loaded.total, total);
+  assert.equal(loaded.totalPages, 3);
+  assert.equal(loaded.page, 3);
+  assert.equal(loaded.messages.length, 50);
+  assert.equal(loaded.messages[0].id, ids[49]);
+  assert.equal(loaded.messages[49].id, ids[0]);
+  assert.equal(loaded.rangeStart, 601);
+  assert.equal(loaded.rangeEnd, 650);
+});
+
+test('page 99 with the first-page marker reports the marked page', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 10, 5, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-first-marker',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(typeof first.snapshot, 'string');
+  assert.equal(typeof first.olderMarker, 'string');
+
+  const loaded = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=99&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(first.olderMarker)}`
+    )
+  });
+  assert.equal(loaded.total, total);
+  assert.equal(loaded.totalPages, 3);
+  assert.equal(loaded.page, 2);
+  assert.equal(loaded.messages.length, 300);
+  assert.equal(loaded.messages[0].id, ids[349]);
+  assert.equal(loaded.messages[299].id, ids[50]);
+  assert.equal(loaded.rangeStart, 301);
+  assert.equal(loaded.rangeEnd, 600);
+});
+
 test('full anchored page reports the actual range after an earlier message moves', async () => {
   setLimits({ messageSize: '64K' });
   const total = 650;

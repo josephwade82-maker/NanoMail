@@ -4,6 +4,16 @@ on:
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
+    inputs:
+      test_scenario:
+        description: 'Use synthetic scan findings on a separate test issue'
+        type: choice
+        options:
+          - none
+          - open
+          - update
+          - close
+        default: none
 
 permissions:
   contents: read
@@ -17,20 +27,31 @@ jobs:
       contents: read
       packages: read
       issues: write
-    env:
-      ISSUE_TITLE: 'Scheduled image scan: fixable HIGH or CRITICAL findings'
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      - name: Set issue title
+        env:
+          TEST_SCENARIO: ${{ inputs.test_scenario }}
+        run: |
+          if [ "$TEST_SCENARIO" = "open" ] || [ "$TEST_SCENARIO" = "update" ] || [ "$TEST_SCENARIO" = "close" ]; then
+            echo "ISSUE_TITLE=Scheduled image scan test issue" >> "$GITHUB_ENV"
+          else
+            echo "ISSUE_TITLE=Scheduled image scan: fixable HIGH or CRITICAL findings" >> "$GITHUB_ENV"
+          fi
+
       - name: Set image name
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       # Shared images for the scan checks and the upgrade check.
       - name: Pull published images
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         run: |
           set -euo pipefail
           digest=
@@ -58,10 +79,39 @@ jobs:
           echo "PUBLISHED_REF=$digest" >> "$GITHUB_ENV"
 
       - name: Build fresh image
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         run: docker build --pull --no-cache --tag nanomail:rebuild .
+
+      - name: Prepare synthetic findings for issue test
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_scenario == 'open' || inputs.test_scenario == 'update') }}
+        env:
+          TEST_SCENARIO: ${{ inputs.test_scenario }}
+        run: |
+          set -euo pipefail
+          echo "PUBLISHED_REF=test://synthetic-scan" >> "$GITHUB_ENV"
+          if [ "$TEST_SCENARIO" = "update" ]; then
+            amd64_id="TEST-UPDATE-AMD64"
+            arm64_id="TEST-UPDATE-ARM64"
+          else
+            amd64_id="TEST-OPEN-AMD64"
+            arm64_id="TEST-OPEN-ARM64"
+          fi
+          jq -n --arg id "$amd64_id" '{Results:[{Vulnerabilities:[{PkgName:"test-package-amd64",InstalledVersion:"1.0.0",FixedVersion:"1.0.1",VulnerabilityID:$id,Severity:"HIGH"}]}]}' > published-amd64-trivy.json
+          jq -n --arg id "$arm64_id" '{Results:[{Vulnerabilities:[{PkgName:"test-package-arm64",InstalledVersion:"1.0.0",FixedVersion:"1.0.1",VulnerabilityID:$id,Severity:"HIGH"}]}]}' > published-arm64-trivy.json
+          printf '%s\n' '{"Results":[]}' > rebuilt-trivy.json
+
+      - name: Prepare clean synthetic scan for issue test
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_scenario == 'close' }}
+        run: |
+          set -euo pipefail
+          echo "PUBLISHED_REF=test://synthetic-scan" >> "$GITHUB_ENV"
+          for file in published-amd64-trivy.json published-arm64-trivy.json rebuilt-trivy.json; do
+            printf '%s\n' '{"Results":[]}' > "$file"
+          done
 
       # Scan checks
       - name: Scan published image (linux/amd64)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
           image-ref: nanomail:published-amd64
@@ -73,6 +123,7 @@ jobs:
           severity: CRITICAL,HIGH
 
       - name: Scan published image (linux/arm64)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
           image-ref: nanomail:published-arm64
@@ -84,6 +135,7 @@ jobs:
           severity: CRITICAL,HIGH
 
       - name: Scan fresh rebuild (linux/amd64)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
           image-ref: nanomail:rebuild
@@ -201,6 +253,7 @@ jobs:
 
       # Upgrade check
       - name: Run upgrade and restore test
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         env:
           NANOMAIL_PREVIOUS_IMAGE: nanomail:published-amd64
           NANOMAIL_NEW_IMAGE: nanomail:rebuild

@@ -9,7 +9,8 @@ RUN npm run build
 
 # Stage 2: runtime on Alpine Linux
 FROM alpine:3.22
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache \
+ && apk add --no-cache \
       opensmtpd \
       opensmtpd-filter-rspamd \
       openssl \

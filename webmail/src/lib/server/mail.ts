@@ -769,7 +769,7 @@ interface ScanContext {
 
 class MultipartPartScanner {
   private contexts: ScanContext[];
-  private pending: string[] = [];
+  private pending = '';
   private parts = 0;
   private readonly maxParts: number;
 
@@ -791,12 +791,11 @@ class MultipartPartScanner {
     while (start < text.length) {
       const newline = text.indexOf('\n', start);
       if (newline === -1) {
-        this.pending.push(text.slice(start));
+        this.pending += text.slice(start);
         return 'continue';
       }
-      this.pending.push(text.slice(start, newline));
-      let line = this.pending.length === 1 ? this.pending[0] ?? '' : this.pending.join('');
-      this.pending.length = 0;
+      let line = this.pending + text.slice(start, newline);
+      this.pending = '';
       if (line.endsWith('\r')) line = line.slice(0, -1);
       const status = this.handleLine(line);
       if (status !== 'continue') return status;
@@ -806,9 +805,9 @@ class MultipartPartScanner {
   }
 
   end(): ScanStatus {
-    if (this.pending.length === 0) return 'continue';
-    let line = this.pending.length === 1 ? this.pending[0] ?? '' : this.pending.join('');
-    this.pending.length = 0;
+    if (!this.pending) return 'continue';
+    let line = this.pending;
+    this.pending = '';
     if (line.endsWith('\r')) line = line.slice(0, -1);
     return this.handleLine(line);
   }
@@ -1057,7 +1056,8 @@ interface PageSnapshot {
 }
 
 function compareGroupOrder(a: PageSnapshot, b: PageSnapshot): number {
-  return b.newestMtime - a.newestMtime || b.base.localeCompare(a.base);
+  if (a.newestMtime !== b.newestMtime) return b.newestMtime - a.newestMtime;
+  return a.base === b.base ? 0 : a.base < b.base ? 1 : -1;
 }
 
 function encodeSnapshot(group: PageSnapshot): string {
@@ -1102,7 +1102,7 @@ function copyKey(inNew: boolean, name: string): string {
 }
 
 function mailboxFingerprint(newNames: string[], curNames: string[]): string {
-  return `new:${JSON.stringify([...newNames].sort())}|cur:${JSON.stringify([...curNames].sort())}`;
+  return JSON.stringify({ new: [...newNames].sort(), cur: [...curNames].sort() });
 }
 
 async function readMailboxListing(dir: string): Promise<MailboxListing> {

@@ -1424,7 +1424,7 @@ test('mailbox totals exclude broken files on unopened pages without reading all 
 });
 
 test('multipart validation counts parts inside nested multipart messages', async () => {
-  setLimits({ messageSize: '64K', parts: '3' });
+  setLimits({ messageSize: '64K', parts: '4' });
   const curDir = path.join(root, LOCAL, 'cur');
   function nestedMessage(innerCount) {
     const innerLines = [];
@@ -1441,7 +1441,8 @@ test('multipart validation counts parts inside nested multipart messages', async
         {
           headers: ['Content-Type: multipart/mixed; boundary="nested-inner"'],
           body: innerLines.join('\r\n')
-        }
+        },
+        textPart('outer tail')
       ],
       'nested-outer'
     );

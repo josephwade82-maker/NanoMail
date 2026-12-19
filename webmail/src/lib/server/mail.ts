@@ -184,7 +184,6 @@ function parseHeaderBlock(block: string): RawHeader[] {
 
 interface HeaderSeparator {
   index: number;
-  length: number;
   end: number;
 }
 
@@ -192,9 +191,9 @@ function headerSeparator(raw: string): HeaderSeparator | null {
   const crlf = raw.indexOf('\r\n\r\n');
   const lf = raw.indexOf('\n\n');
   if (crlf !== -1 && (lf === -1 || crlf < lf)) {
-    return { index: crlf, length: 4, end: crlf + 4 };
+    return { index: crlf, end: crlf + 4 };
   }
-  if (lf !== -1) return { index: lf, length: 2, end: lf + 2 };
+  if (lf !== -1) return { index: lf, end: lf + 2 };
   return null;
 }
 
@@ -414,7 +413,6 @@ function boundaryKindAt(line: string, delimiter: string): BoundaryKind {
 }
 
 interface MimePartNode {
-  depth: number;
   headers: RawHeader[];
   body: string;
   children: MimePartNode[] | null;
@@ -553,11 +551,8 @@ function lineTooLong(): MailLimitError {
 function readMimeTree(body: string, boundary: string, maxParts: number): MimePartNode[] {
   const reader = new MimePartReader(boundary, maxParts, true);
   let status = reader.feedText(body);
+  if (status === 'continue') status = reader.end();
   if (status === 'exceeded') throw reader.toError();
-  if (status !== 'done') {
-    status = reader.end();
-    if (status === 'exceeded') throw reader.toError();
-  }
   return reader.parts;
 }
 
@@ -581,10 +576,7 @@ function parseMail(raw: Buffer, mode: ParseMode, attachmentIndex = -1): ParsedMa
     maxAttachmentBytes: maxAttachmentBytes(),
     maxMessageBytes: limit
   };
-  const content = contentTypeInfo(headers);
-  const boundary = content.type.startsWith('multipart/')
-    ? content.params.get('boundary') || null
-    : null;
+  const boundary = multipartBoundaryFromHeaders(headers);
   if (boundary) {
     for (const part of readMimeTree(body, boundary, state.maxParts)) {
       parseMimeNode(part, acc, state);
@@ -795,18 +787,6 @@ async function readHeaderBlock(handle: FileHandle, size: number): Promise<Buffer
   return chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks);
 }
 
-function multipartBoundary(header: Buffer): string | null {
-  return multipartBoundaryFromHeaders(splitHeaders(header.toString('latin1')).headers);
-}
-
-function headerBodyOffset(header: Buffer): number | null {
-  const crlf = header.indexOf('\r\n\r\n');
-  const lf = header.indexOf('\n\n');
-  if (crlf !== -1 && (lf === -1 || crlf < lf)) return crlf + 4;
-  if (lf !== -1) return lf + 2;
-  return null;
-}
-
 type ScanStatus = 'continue' | 'exceeded' | 'done';
 type ScanFailure = 'too_many_parts' | 'header_too_large' | 'line_too_long';
 
@@ -819,7 +799,6 @@ interface ScanContext {
   children: MimePartNode[];
   current: MimePartNode | null;
   raw: string[] | null;
-  collectingRaw: boolean;
 }
 
 class MimePartReader {
@@ -846,22 +825,19 @@ class MimePartReader {
     let start = 0;
     while (start < text.length) {
       const newline = text.indexOf('\n', start);
-      if (newline === -1) {
-        if (this.pending.length + (text.length - start) > MIME_LINE_LIMIT) {
-          return this.reject('line_too_long');
-        }
-        this.pending += text.slice(start);
-        return 'continue';
-      }
-      const segment = text.slice(start, newline);
+      const end = newline === -1 ? text.length : newline;
+      const segment = text.slice(start, end);
       if (this.pending.length + segment.length > MIME_LINE_LIMIT) {
         return this.reject('line_too_long');
       }
-      let rawLine = this.pending + segment + '\n';
+      if (newline === -1) {
+        this.pending += segment;
+        return 'continue';
+      }
+      const raw = this.pending + segment;
       this.pending = '';
-      let line = rawLine.slice(0, -1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      const status = this.handleLine(line, rawLine);
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      const status = this.handleLine(line, raw + '\n');
       if (status !== 'continue') return status;
       start = newline + 1;
     }
@@ -907,8 +883,7 @@ class MimePartReader {
       headerBytes: 0,
       children,
       current: null,
-      raw: null,
-      collectingRaw: false
+      raw: null
     };
   }
 
@@ -971,14 +946,11 @@ class MimePartReader {
   }
 
   private appendRaw(context: ScanContext, rawLine: string): void {
-    if (this.captureParts && context.collectingRaw && context.raw) {
-      context.raw.push(rawLine);
-    }
+    if (context.raw) context.raw.push(rawLine);
   }
 
   private beginPart(context: ScanContext): void {
     const node: MimePartNode = {
-      depth: context.depth + 1,
       headers: [],
       body: '',
       children: null
@@ -988,7 +960,6 @@ class MimePartReader {
     context.readingHeaders = true;
     context.headerLines.length = 0;
     context.headerBytes = 0;
-    context.collectingRaw = this.captureParts;
     context.raw = this.captureParts ? [] : null;
   }
 
@@ -1004,14 +975,13 @@ class MimePartReader {
     if (!boundary) return;
     const children: MimePartNode[] = [];
     context.current.children = children;
-    context.collectingRaw = false;
     context.raw = null;
     this.contexts.push(this.createContext('--' + boundary, partDepth, children));
   }
 
   private finalizePart(context: ScanContext, terminatedByBoundary: boolean): void {
     const current = context.current;
-    if (current && this.captureParts && context.collectingRaw && context.raw) {
+    if (current && context.raw) {
       let raw = context.raw.join('');
       if (terminatedByBoundary) {
         if (raw.endsWith('\r\n')) raw = raw.slice(0, -2);
@@ -1023,7 +993,6 @@ class MimePartReader {
     }
     context.current = null;
     context.raw = null;
-    context.collectingRaw = false;
     context.readingHeaders = false;
     context.headerLines.length = 0;
     context.headerBytes = 0;
@@ -1067,14 +1036,16 @@ async function validateMessageCopy(filePath: string): Promise<boolean> {
     if (stat.size > limit) return false;
     const header = await readHeaderBlock(handle, stat.size);
     if (!header) return false;
-    const boundary = multipartBoundary(header);
+    const headerText = header.toString('latin1');
+    const separator = headerSeparator(headerText);
+    const headers = parseHeaderBlock(separator ? headerText.slice(0, separator.index) : headerText);
+    const boundary = multipartBoundaryFromHeaders(headers);
     if (!boundary) return true;
-    const bodyStart = headerBodyOffset(header);
-    if (bodyStart === null) return true;
+    if (!separator) return true;
     return await validateMultipartBody(
       handle,
       boundary,
-      header.subarray(bodyStart),
+      header.subarray(separator.end),
       header.length,
       stat.size
     );

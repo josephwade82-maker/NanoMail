@@ -29,7 +29,10 @@ const EMPTY_BUFFER = Buffer.alloc(0);
 const LIST_LIMIT = 300;
 const LIST_CACHE_TTL_MS = 5_000;
 const LIST_CACHE_MAX_ENTRIES = 64;
+const HEADER_CHUNK_SIZE = 256;
 const MEDIA_TYPE_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
+
+type FileHandle = Awaited<ReturnType<typeof fs.open>>;
 
 interface RawHeader {
   name: string;
@@ -710,6 +713,53 @@ async function readMessageFile(filePath: string) {
   }
 }
 
+async function readHeaderBlock(handle: FileHandle, size: number): Promise<Buffer> {
+  let header = EMPTY_BUFFER;
+  let offset = 0;
+  while (offset < size) {
+    const chunk = Buffer.allocUnsafe(Math.min(HEADER_CHUNK_SIZE, size - offset));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+    const part = chunk.subarray(0, bytesRead);
+    header = header.length === 0 ? part : Buffer.concat([header, part]);
+    if (header.indexOf('\r\n\r\n') !== -1 || header.indexOf('\n\n') !== -1) break;
+  }
+  return header;
+}
+
+function isMultipartHeader(header: Buffer): boolean {
+  const { headers } = splitHeaders(header.toString('latin1'));
+  const contentType = getHeader(headers, 'content-type') || 'text/plain; charset=utf-8';
+  const rawType = contentType.split(';')[0].trim().toLowerCase();
+  const type = rawType ? safeContentType(rawType) : 'text/plain';
+  return type.startsWith('multipart/') && Boolean(parseParams(contentType).get('boundary'));
+}
+
+// Single-part messages can be checked from their headers without reading the
+// body. Multipart messages need their full structure checked for part limits.
+async function validateMessageCopy(filePath: string): Promise<boolean> {
+  const limit = maxMessageBytes();
+  const handle = await fs.open(filePath, 'r');
+  let multipart = false;
+  try {
+    const stat = await handle.stat();
+    if (stat.size > limit) return false;
+    const header = await readHeaderBlock(handle, stat.size);
+    multipart = isMultipartHeader(header);
+  } finally {
+    await handle.close();
+  }
+  if (!multipart) return true;
+  try {
+    const { raw } = await readMessageFile(filePath);
+    parseMail(raw, 'summary');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface MessageCopy {
   name: string;
   inNew: boolean;
@@ -780,6 +830,46 @@ function groupSignature(group: MessageGroup): string {
     .join('|');
 }
 
+async function validateMailboxGroups(
+  groups: IndexedMessageGroup[],
+  invalid: Map<string, string>,
+  unreadOverrides: Map<string, GroupUnreadOverride>,
+  maxBytes: number
+): Promise<void> {
+  let next = 0;
+  const workerCount = Math.min(groups.length, mailConcurrency());
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = next;
+      next += 1;
+      if (index >= groups.length) return;
+      const group = groups[index];
+      if (!group) return;
+      const eligible = group.copies.filter((copy) => copy.size <= maxBytes);
+      let unread: boolean | null = null;
+      for (const copy of eligible) {
+        try {
+          const valid = await withMailReadSlot(() => validateMessageCopy(copy.filePath));
+          if (valid) {
+            unread = isUnreadCopy(copy);
+            break;
+          }
+        } catch {
+          // Try another copy with the same base name.
+        }
+      }
+      if (unread === null) {
+        invalid.set(group.base, group.signature);
+        unreadOverrides.delete(group.base);
+      } else {
+        invalid.delete(group.base);
+        unreadOverrides.set(group.base, { signature: group.signature, unread });
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
 async function readMailboxIndex(
   dir: string,
   fingerprint: string,
@@ -835,6 +925,11 @@ async function readMailboxIndex(
       }
     }
   }
+  const pending = sortedGroups.filter((group) => {
+    if (invalid.get(group.base) === group.signature) return false;
+    return unreadOverrides.get(group.base)?.signature !== group.signature;
+  });
+  await validateMailboxGroups(pending, invalid, unreadOverrides, maxMessageBytes());
   return {
     fingerprint,
     validationKey,

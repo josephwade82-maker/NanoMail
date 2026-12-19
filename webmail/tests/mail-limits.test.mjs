@@ -332,10 +332,28 @@ test('300-message listing cap selects candidates by file time, sorts by Date, an
   assert.equal(listed.length, cap);
   assert.deepEqual(listed.map((entry) => entry.id), expectedIds);
 
-  // The list reads each selected group once, plus the valid fallback copy.
-  // No older file (0..49) may be opened.
-  const expectedOpened = [...expectedIds, `${duplicateId}:2,S`].sort();
-  assert.deepEqual([...opened].sort(), expectedOpened);
+  // Index building header-checks every eligible file once so totals include
+  // readable messages on unopened pages. Only the newest 300 groups get a
+  // second, full read for the page; older files stay at the header check.
+  const openCounts = new Map();
+  for (const name of opened) {
+    openCounts.set(name, (openCounts.get(name) ?? 0) + 1);
+  }
+  for (let index = 0; index < selectedStart; index += 1) {
+    assert.equal(
+      openCounts.get(idFor(index)),
+      1,
+      `${idFor(index)} should only be header-checked`
+    );
+  }
+  for (const id of expectedIds) {
+    if (id === duplicateId) {
+      assert.equal(openCounts.get(`${id}:2,S`), 2);
+      assert.equal(openCounts.get(id), 1);
+    } else {
+      assert.equal(openCounts.get(id), 2);
+    }
+  }
 
   const duplicate = listed.find((entry) => entry.id === duplicateId);
   assert.equal(duplicate?.subject, `Bulk message ${duplicateIndex}`);
@@ -842,6 +860,105 @@ test('mailbox counts skip oversized and broken files and keep older pages reacha
   const refreshed = await mail.listMailboxPage(LOCAL, 'inbox', 1);
   assert.equal(refreshed.total, total + 1);
   assert.equal(refreshed.unread, 1);
+});
+
+test('mailbox totals exclude broken files on unopened pages without reading all old bodies', async () => {
+  setLimits({ messageSize: '64K', parts: '2' });
+  const total = 350;
+  const baseTime = Date.UTC(2026, 8, 1, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+  const newDir = path.join(root, LOCAL, 'new');
+  const ids = Array.from(
+    { length: total },
+    (_, index) => `unseen-valid-${String(index).padStart(3, '0')}`
+  );
+  const largeBody = 'x'.repeat(2000);
+  await Promise.all(
+    ids.map(async (id, index) => {
+      const stamp = new Date(baseTime + index * minute);
+      await writeMessage(
+        `${id}:2,S`,
+        simpleMessage({
+          subject: `Unseen valid message ${index}`,
+          body: index === 0 ? largeBody : `Body for unseen valid message ${index}`,
+          date: stamp.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, `${id}:2,S`), stamp, stamp);
+    })
+  );
+
+  const brokenStamp = new Date(baseTime + 10 * minute + 30000);
+  await writeMessage(
+    'unseen-broken:2,F',
+    multipartMessage([textPart('first'), textPart('second'), textPart('third')]),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'unseen-broken:2,F'), brokenStamp, brokenStamp);
+
+  const oversizedStamp = new Date(baseTime - minute);
+  await writeMessage(
+    'unseen-oversized',
+    Buffer.concat([
+      Buffer.from(simpleMessage({ subject: 'Oversized' })),
+      Buffer.alloc(70 * 1024, 0x78)
+    ]),
+    'new'
+  );
+  await fs.utimes(path.join(newDir, 'unseen-oversized'), oversizedStamp, oversizedStamp);
+
+  const originalOpen = fs.open;
+  const bytesRead = new Map();
+  fs.open = async (filePath, ...args) => {
+    const name = path.basename(String(filePath));
+    const handle = await originalOpen.call(fs, filePath, ...args);
+    return {
+      stat: (...statArgs) => handle.stat(...statArgs),
+      read: async (...readArgs) => {
+        const result = await handle.read(...readArgs);
+        bytesRead.set(name, (bytesRead.get(name) ?? 0) + result.bytesRead);
+        return result;
+      },
+      close: (...closeArgs) => handle.close(...closeArgs)
+    };
+  };
+  let page1;
+  try {
+    page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  } finally {
+    fs.open = originalOpen;
+  }
+
+  const largeName = `${ids[0]}:2,S`;
+  const largeSize = (await fs.stat(path.join(curDir, largeName))).size;
+  const largeBytes = bytesRead.get(largeName) ?? 0;
+  assert.ok(largeBytes > 0, 'older message headers should be checked');
+  assert.ok(
+    largeBytes < largeSize,
+    `older message body should not be fully read (${largeBytes} of ${largeSize} bytes)`
+  );
+
+  assert.equal(page1.total, total);
+  assert.equal(page1.unread, 0);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page1.messages[0].id, ids[349]);
+  assert.equal(page1.messages[299].id, ids[50]);
+  assert.equal(page1.messages.some((entry) => entry.id === 'unseen-broken'), false);
+  assert.equal(page1.messages.some((entry) => entry.id === 'unseen-oversized'), false);
+
+  const page2 = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+  assert.equal(page2.total, total);
+  assert.equal(page2.unread, 0);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.messages.length, 50);
+  assert.equal(page2.messages[0].id, ids[49]);
+  assert.equal(page2.messages[49].id, ids[0]);
+  assert.equal(page2.messages.some((entry) => entry.id === 'unseen-broken'), false);
+  assert.equal(page2.messages.some((entry) => entry.id === 'unseen-oversized'), false);
 });
 
 test('message size limit accepts the exact limit, rejects larger messages, and skips them in lists', async () => {

@@ -19,14 +19,10 @@
   $effect(() => {
     if (!settingsOpen) return;
     const root = document.documentElement;
-    const body = document.body;
-    const previousRootOverflow = root.style.overflow;
-    const previousBodyOverflow = body.style.overflow;
+    const previousOverflow = root.style.overflow;
     root.style.overflow = 'hidden';
-    body.style.overflow = 'hidden';
     return () => {
-      root.style.overflow = previousRootOverflow;
-      body.style.overflow = previousBodyOverflow;
+      root.style.overflow = previousOverflow;
     };
   });
 
@@ -212,7 +208,6 @@
     <button
       class="settings-backdrop"
       type="button"
-      aria-label="Close settings"
       aria-hidden="true"
       tabindex="-1"
       onclick={() => void closeSettings()}

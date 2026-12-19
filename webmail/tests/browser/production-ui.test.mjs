@@ -965,10 +965,43 @@ test('theme picker works with keyboard and keeps focus inside the dialog', { tim
   }
 });
 
-test('settings dialog locks background scrolling and hides the page from screen readers', { timeout: 45000 }, async () => {
-  const viewport = { width: 390, height: 420 };
+test('settings dialog locks scrolling without losing position and hides the page from screen readers', { timeout: 60000 }, async () => {
+  const viewport = { width: 1280, height: 600 };
+  const curDir = path.join(maildirRoot, 'alice', 'cur');
+  const createdFiles = [];
+  await Promise.all(
+    Array.from({ length: 20 }, async (_, index) => {
+      const id = `settings-scroll-${String(index).padStart(2, '0')}`;
+      const stamp = new Date(Date.UTC(2021, 2, 1, 12, 0, 0) + index * 60000);
+      const filePath = path.join(curDir, `${id}:2,S`);
+      createdFiles.push(filePath);
+      await fs.writeFile(
+        filePath,
+        rawMessage({
+          from: `Scroll Sender ${index} <scroll${index}@example.com>`,
+          to: 'Alice <alice@example.com>',
+          subject: `Scroll message ${index}`,
+          date: stamp.toUTCString(),
+          messageId: `${id}@example.com`,
+          body: `Scroll body ${index}`
+        }),
+        'utf8'
+      );
+      await fs.utimes(filePath, stamp, stamp);
+    })
+  );
+
   const { context, page } = await newPage({ authenticated: true, viewport });
   try {
+    const modalState = () =>
+      page.evaluate(() => ({
+        overflow: document.documentElement.style.overflow,
+        sidebarInert: document.querySelector('.sidebar')?.inert,
+        mainInert: document.querySelector('.main')?.inert,
+        sidebarHidden: document.querySelector('.sidebar')?.getAttribute('aria-hidden'),
+        mainHidden: document.querySelector('.main')?.getAttribute('aria-hidden')
+      }));
+
     await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
     await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
     const dimensions = await page.evaluate(() => ({
@@ -979,31 +1012,26 @@ test('settings dialog locks background scrolling and hides the page from screen 
       dimensions.scrollHeight > dimensions.innerHeight + 100,
       'page should be scrollable before opening settings'
     );
+    await page.evaluate(() => window.scrollTo(0, 300));
+    const yBeforeOpen = await page.evaluate(() => window.scrollY);
+    assert.ok(yBeforeOpen > 0);
     assert.equal(await page.getByRole('navigation', { name: 'Mail folders' }).count(), 1);
     assert.equal(await page.getByRole('heading', { name: 'Inbox', exact: true }).count(), 1);
 
     const gear = page.getByRole('button', { name: 'Settings', exact: true });
-    await gear.focus();
-    await page.keyboard.press('Enter');
+    await gear.click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await dialog.waitFor();
     await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'radio');
+    assert.equal(await page.evaluate(() => window.scrollY), yBeforeOpen);
 
-    const locked = await page.evaluate(() => ({
-      rootOverflow: getComputedStyle(document.documentElement).overflow,
-      bodyOverflow: getComputedStyle(document.body).overflow,
-      sidebarInert: document.querySelector('.sidebar')?.inert,
-      mainInert: document.querySelector('.main')?.inert,
-      sidebarHidden: document.querySelector('.sidebar')?.getAttribute('aria-hidden'),
-      mainHidden: document.querySelector('.main')?.getAttribute('aria-hidden')
-    }));
-    assert.equal(locked.rootOverflow, 'hidden');
-    assert.equal(locked.bodyOverflow, 'hidden');
-    assert.equal(locked.sidebarInert, true);
-    assert.equal(locked.mainInert, true);
-    assert.equal(locked.sidebarHidden, 'true');
-    assert.equal(locked.mainHidden, 'true');
-
+    assert.deepEqual(await modalState(), {
+      overflow: 'hidden',
+      sidebarInert: true,
+      mainInert: true,
+      sidebarHidden: 'true',
+      mainHidden: 'true'
+    });
     assert.equal(await page.getByRole('heading', { name: 'Inbox', exact: true }).count(), 0);
     assert.equal(await page.getByRole('navigation', { name: 'Mail folders' }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Settings', exact: true }).count(), 0);
@@ -1019,23 +1047,17 @@ test('settings dialog locks background scrolling and hides the page from screen 
 
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'hidden' });
-    const restored = await page.evaluate(() => ({
-      rootOverflow: document.documentElement.style.overflow,
-      bodyOverflow: document.body.style.overflow,
-      sidebarInert: document.querySelector('.sidebar')?.inert,
-      mainInert: document.querySelector('.main')?.inert,
-      sidebarHidden: document.querySelector('.sidebar')?.getAttribute('aria-hidden'),
-      mainHidden: document.querySelector('.main')?.getAttribute('aria-hidden')
-    }));
-    assert.equal(restored.rootOverflow, '');
-    assert.equal(restored.bodyOverflow, '');
-    assert.equal(restored.sidebarInert, false);
-    assert.equal(restored.mainInert, false);
-    assert.equal(restored.sidebarHidden, null);
-    assert.equal(restored.mainHidden, null);
+    assert.deepEqual(await modalState(), {
+      overflow: '',
+      sidebarInert: false,
+      mainInert: false,
+      sidebarHidden: null,
+      mainHidden: null
+    });
     assert.equal(await page.getByRole('heading', { name: 'Inbox', exact: true }).count(), 1);
     assert.equal(await page.getByRole('navigation', { name: 'Mail folders' }).count(), 1);
     assert.equal(await page.getByRole('button', { name: 'Settings', exact: true }).count(), 1);
+    assert.equal(await page.evaluate(() => window.scrollY), yBeforeOpen);
 
     const yAfterClose = await page.evaluate(() => window.scrollY);
     await page.mouse.move(10, 10);
@@ -1043,5 +1065,6 @@ test('settings dialog locks background scrolling and hides the page from screen 
     await page.waitForFunction((before) => window.scrollY > before, yAfterClose);
   } finally {
     await context.close();
+    await Promise.all(createdFiles.map((filePath) => fs.rm(filePath, { force: true })));
   }
 });

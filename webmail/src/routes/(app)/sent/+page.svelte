@@ -13,7 +13,7 @@
   <div class="topbar-title">
     <h1>Sent</h1>
     <span class="count">
-      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}
+      {data.total} {data.total === 1 ? 'message' : 'messages'}
     </span>
   </div>
   <a class="btn btn-primary" href="/compose">New message</a>
@@ -25,5 +25,11 @@
     folder="sent"
     emptyTitle="Nothing sent yet"
     emptyText="Messages you send from this webmail will be saved here."
+    page={data.page}
+    pageSize={data.pageSize}
+    total={data.total}
+    totalPages={data.totalPages}
+    hasNewer={data.hasNewer}
+    hasOlder={data.hasOlder}
   />
 </div>

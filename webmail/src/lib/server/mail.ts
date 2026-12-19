@@ -15,6 +15,7 @@ import {
 import { sanitizeHtml } from '#lib/sanitizeHtml.mjs';
 import type {
   MailAttachment,
+  MailboxPage,
   MailFolder,
   MailMessage,
   MailSummary,
@@ -718,7 +719,21 @@ interface MessageGroup {
   newestMtime: number;
 }
 
-export async function listMessages(local: string, folder: MailFolder): Promise<MailSummary[]> {
+export function parsePageParam(value: string | null): number {
+  if (!value || !/^[1-9]\d*$/.test(value)) return 1;
+  const page = Number(value);
+  return Number.isSafeInteger(page) ? page : 1;
+}
+
+function isUnreadCopy(file: MessageCopy): boolean {
+  return file.inNew || !flagsOf(file.name).includes('S');
+}
+
+export async function listMailboxPage(
+  local: string,
+  folder: MailFolder,
+  requestedPage = 1
+): Promise<MailboxPage> {
   const dir = boxDir(local, folder);
   const files: MessageCopy[] = [];
   for (const file of await listFilesWithMtime(path.join(dir, 'new'))) {
@@ -739,10 +754,19 @@ export async function listMessages(local: string, folder: MailFolder): Promise<M
       groups.set(base, { base, copies: [file], newestMtime: file.mtimeMs });
     }
   }
-  // Keep only the newest candidates before reading and parsing message bodies.
-  const candidates = [...groups.values()]
-    .sort((a, b) => b.newestMtime - a.newestMtime || b.base.localeCompare(a.base))
-    .slice(0, LIST_LIMIT);
+  const sortedGroups = [...groups.values()].sort(
+    (a, b) => b.newestMtime - a.newestMtime || b.base.localeCompare(a.base)
+  );
+  const total = sortedGroups.length;
+  const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
+  const page = Math.min(
+    Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1,
+    totalPages
+  );
+  const offset = (page - 1) * LIST_LIMIT;
+  // Keep only this page's newest candidates before reading and parsing message bodies.
+  const candidates = sortedGroups.slice(offset, offset + LIST_LIMIT);
+  const totalUnread = sortedGroups.filter((group) => group.copies.some(isUnreadCopy)).length;
 
   const messages: MailSummary[] = [];
   let next = 0;
@@ -759,7 +783,7 @@ export async function listMessages(local: string, folder: MailFolder): Promise<M
           const summary = await withMailReadSlot(async () => {
             const { raw, stat } = await readMessageFile(file.filePath);
             const parsed = parseMail(raw, 'summary');
-            const unread = file.inNew || !flagsOf(file.name).includes('S');
+            const unread = isUnreadCopy(file);
             return summarize(candidate.base, raw.length, parsed, unread, stat.mtimeMs);
           });
           messages.push(summary);
@@ -773,7 +797,20 @@ export async function listMessages(local: string, folder: MailFolder): Promise<M
   await Promise.all(workers);
 
   messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
-  return messages.slice(0, LIST_LIMIT);
+  return {
+    messages,
+    total,
+    unread: totalUnread,
+    page,
+    pageSize: LIST_LIMIT,
+    totalPages,
+    hasNewer: page > 1,
+    hasOlder: page < totalPages
+  };
+}
+
+export async function listMessages(local: string, folder: MailFolder): Promise<MailSummary[]> {
+  return (await listMailboxPage(local, folder, 1)).messages;
 }
 
 export async function getMessage(

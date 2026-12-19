@@ -3,8 +3,6 @@
   import type { PageProps } from './$types';
 
   let { data, form }: PageProps = $props();
-
-  const unread = $derived(data.messages.filter((m) => m.unread).length);
 </script>
 
 <svelte:head>
@@ -15,10 +13,10 @@
   <div class="topbar-title">
     <h1>Junk</h1>
     <span class="count">
-      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}
+      {data.total} {data.total === 1 ? 'message' : 'messages'}
     </span>
-    {#if unread}
-      <span class="count count-unread">{unread} unread</span>
+    {#if data.unread}
+      <span class="count count-unread">{data.unread} unread</span>
     {/if}
   </div>
   <a class="btn btn-primary" href="/compose">New message</a>
@@ -36,5 +34,11 @@
     folder="junk"
     emptyTitle="No junk mail"
     emptyText="Messages marked as spam will appear here."
+    page={data.page}
+    pageSize={data.pageSize}
+    total={data.total}
+    totalPages={data.totalPages}
+    hasNewer={data.hasNewer}
+    hasOlder={data.hasOlder}
   />
 </div>

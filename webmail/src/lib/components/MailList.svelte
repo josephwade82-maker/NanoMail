@@ -7,9 +7,32 @@
     folder: MailFolder;
     emptyTitle: string;
     emptyText: string;
+    page: number;
+    pageSize: number;
+    total: number;
+    totalPages: number;
+    hasNewer: boolean;
+    hasOlder: boolean;
   }
 
-  let { messages, folder, emptyTitle, emptyText }: Props = $props();
+  let {
+    messages,
+    folder,
+    emptyTitle,
+    emptyText,
+    page,
+    pageSize,
+    total,
+    totalPages,
+    hasNewer,
+    hasOlder
+  }: Props = $props();
+
+  const basePath = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
+  const newerHref = $derived(page <= 2 ? basePath : `${basePath}?page=${page - 1}`);
+  const olderHref = $derived(`${basePath}?page=${page + 1}`);
+  const rangeStart = $derived((page - 1) * pageSize + 1);
+  const rangeEnd = $derived(Math.min(total, (page - 1) * pageSize + messages.length));
 </script>
 
 {#if messages.length === 0}
@@ -55,4 +78,21 @@
       </div>
     {/each}
   </div>
+  {#if totalPages > 1}
+    <nav class="pager" aria-label="Message pages">
+      <p class="pager-info">Showing {rangeStart}–{rangeEnd} of {total}</p>
+      <div class="pager-actions">
+        {#if hasNewer}
+          <a class="btn btn-small" href={newerHref} rel="prev">
+            <span aria-hidden="true">←</span> Newer
+          </a>
+        {/if}
+        {#if hasOlder}
+          <a class="btn btn-small btn-primary" href={olderHref} rel="next">
+            Load older <span aria-hidden="true">→</span>
+          </a>
+        {/if}
+      </div>
+    </nav>
+  {/if}
 {/if}

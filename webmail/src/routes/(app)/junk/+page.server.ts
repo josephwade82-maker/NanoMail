@@ -1,11 +1,11 @@
 import { fail, redirect } from '@sveltejs/kit';
-import { listMessages, moveMessageToInbox } from '#lib/server/mail';
+import { listMailboxPage, moveMessageToInbox, parsePageParam } from '#lib/server/mail';
 import type { Actions, PageServerLoad } from './$types';
 
-export const load: PageServerLoad = async ({ locals }) => {
+export const load: PageServerLoad = async ({ locals, url }) => {
   const user = locals.user;
   if (!user) redirect(303, '/login');
-  return { messages: await listMessages(user.local, 'junk') };
+  return await listMailboxPage(user.local, 'junk', parsePageParam(url.searchParams.get('page')));
 };
 
 export const actions: Actions = {

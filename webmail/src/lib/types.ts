@@ -21,6 +21,17 @@ export interface MailSummary {
   size: number;
 }
 
+export interface MailboxPage {
+  messages: MailSummary[];
+  total: number;
+  unread: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  hasNewer: boolean;
+  hasOlder: boolean;
+}
+
 export interface MailAttachment {
   filename: string;
   contentType: string;

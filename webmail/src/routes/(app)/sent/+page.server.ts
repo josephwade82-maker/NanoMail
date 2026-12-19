@@ -1,9 +1,9 @@
 import { redirect } from '@sveltejs/kit';
-import { listMessages } from '#lib/server/mail';
+import { listMailboxPage, parsePageParam } from '#lib/server/mail';
 import type { PageServerLoad } from './$types';
 
-export const load: PageServerLoad = async ({ locals }) => {
+export const load: PageServerLoad = async ({ locals, url }) => {
   const user = locals.user;
   if (!user) redirect(303, '/login');
-  return { messages: await listMessages(user.local, 'sent') };
+  return await listMailboxPage(user.local, 'sent', parsePageParam(url.searchParams.get('page')));
 };

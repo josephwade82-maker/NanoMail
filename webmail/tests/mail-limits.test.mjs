@@ -2538,6 +2538,76 @@ test('multipart boundaries match exactly and flush an unterminated final part', 
   assert.equal(attachment.data.toString('utf8'), 'tail-data');
 });
 
+test('quoted MIME parameters keep semicolons and escaped quotes in filenames', async () => {
+  setLimits({ messageSize: '64K', attachmentSize: '1K', parts: '10' });
+  const boundary = 'quoted-params-boundary';
+  const first = Buffer.from('first-file');
+  const second = Buffer.from('second-file');
+  const third = Buffer.from('third-file');
+  const raw = [
+    'From: Alice <alice@example.com>',
+    'To: Bob <bob@example.com>',
+    'Subject: Quoted attachment names',
+    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
+    'Message-ID: <quoted-params@example.com>',
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'Message body',
+    `--${boundary}`,
+    'Content-Type: application/octet-stream; name="report; final.bin"; note="ignored; value"',
+    'Content-Disposition: attachment; filename="report; final.bin"; size="10"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    first.toString('base64'),
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=utf-8; name="data; name.txt"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    second.toString('base64'),
+    `--${boundary}`,
+    'Content-Type: application/octet-stream; name="quoted; \\"final\\".bin"',
+    'Content-Disposition: attachment; filename="quoted; \\"final\\".bin"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    third.toString('base64'),
+    `--${boundary}--`,
+    ''
+  ].join('\r\n');
+  await writeMessage('quoted-params', raw, 'cur');
+
+  const message = await mail.getMessage(LOCAL, 'inbox', 'quoted-params');
+  assert.ok(message);
+  assert.deepEqual(
+    message.attachments.map((attachment) => ({
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      size: attachment.size
+    })),
+    [
+      { filename: 'report; final.bin', contentType: 'application/octet-stream', size: first.length },
+      { filename: 'data; name.txt', contentType: 'text/plain', size: second.length },
+      {
+        filename: 'quoted; "final".bin',
+        contentType: 'application/octet-stream',
+        size: third.length
+      }
+    ]
+  );
+
+  const firstDownload = await mail.getAttachment(LOCAL, 'inbox', 'quoted-params', 0);
+  assert.ok(firstDownload);
+  assert.equal(firstDownload.filename, 'report; final.bin');
+  assert.equal(firstDownload.data.toString('utf8'), 'first-file');
+  const thirdDownload = await mail.getAttachment(LOCAL, 'inbox', 'quoted-params', 2);
+  assert.ok(thirdDownload);
+  assert.equal(thirdDownload.filename, 'quoted; "final".bin');
+  assert.equal(thirdDownload.data.toString('utf8'), 'third-file');
+});
+
 test('attachment size limit is checked when downloading, not when reading metadata', async () => {
   setLimits({ messageSize: '64K', attachmentSize: '8B', parts: '10' });
   await writeMessage(

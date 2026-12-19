@@ -206,9 +206,31 @@ function splitHeaders(raw: string): { headers: RawHeader[]; body: string } {
   };
 }
 
+function splitParams(value: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const char = value[i];
+    if (escaped) {
+      escaped = false;
+    } else if (char === '\\' && quoted) {
+      escaped = true;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (char === ';' && !quoted) {
+      parts.push(value.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(value.slice(start));
+  return parts;
+}
+
 function parseParams(headerValue: string): Map<string, string> {
   const params = new Map<string, string>();
-  const parts = headerValue.split(';');
+  const parts = splitParams(headerValue);
   for (const part of parts.slice(1)) {
     const eq = part.indexOf('=');
     if (eq === -1) continue;

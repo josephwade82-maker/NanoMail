@@ -22,6 +22,7 @@ let mail;
 let configModule;
 let attachmentRoute;
 let pageRoute;
+let inboxRoute;
 let root;
 
 function delay(ms) {
@@ -40,12 +41,16 @@ function setLimits({
   env.WEBMAIL_MAX_CONCURRENCY = concurrency;
 }
 
-function simpleMessage({ subject = 'Limit test', body = 'Hello' } = {}) {
+function simpleMessage({
+  subject = 'Limit test',
+  body = 'Hello',
+  date = 'Tue, 01 Dec 2026 10:00:00 +0000'
+} = {}) {
   return [
     'From: Alice <alice@example.com>',
     'To: Bob <bob@example.com>',
     `Subject: ${subject}`,
-    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
+    `Date: ${date}`,
     'Message-ID: <limit-test@example.com>',
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset=utf-8',
@@ -196,6 +201,7 @@ before(async () => {
   configModule = await vite.ssrLoadModule('/src/lib/server/config.ts');
   attachmentRoute = await vite.ssrLoadModule('/src/routes/(app)/api/attachment/[id]/+server.ts');
   pageRoute = await vite.ssrLoadModule('/src/routes/(app)/mail/[id]/+page.server.ts');
+  inboxRoute = await vite.ssrLoadModule('/src/routes/(app)/inbox/+page.server.ts');
 });
 
 after(async () => {
@@ -210,6 +216,180 @@ beforeEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
   await fs.mkdir(path.join(root, LOCAL, 'new'), { recursive: true });
   await fs.mkdir(path.join(root, LOCAL, 'cur'), { recursive: true });
+});
+
+test('300-message listing cap selects candidates by file time, sorts by Date, and falls back to a duplicate Maildir copy', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 350;
+  const cap = 300;
+  const selectedStart = total - cap;
+  const duplicateIndex = 250;
+  const baseTime = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+  const newDir = path.join(root, LOCAL, 'new');
+  const idFor = (index) => `bulk-${String(index).padStart(3, '0')}`;
+  const duplicateId = idFor(duplicateIndex);
+
+  await Promise.all(
+    Array.from({ length: total }, async (_, index) => {
+      const id = idFor(index);
+      // File times increase with index, while Date headers decrease with index.
+      const fileTime = new Date(baseTime + index * minute);
+      const date = new Date(baseTime - index * minute);
+      const subject = `Bulk message ${index}`;
+      const body = `Body for bulk message ${index}`;
+      if (index === duplicateIndex) {
+        // The newer copy is too large. Make the valid copy older than every
+        // other file so the failed copy's time must select this group.
+        const broken = Buffer.concat([
+          Buffer.from(
+            simpleMessage({
+              subject: 'Broken newest copy',
+              body: 'This copy must not appear',
+              date: date.toUTCString()
+            })
+          ),
+          Buffer.alloc(70 * 1024, 0x78)
+        ]);
+        await writeMessage(id, broken, 'new');
+        await fs.utimes(path.join(newDir, id), fileTime, fileTime);
+        await writeMessage(
+          `${id}:2,S`,
+          simpleMessage({ subject, body, date: date.toUTCString() }),
+          'cur'
+        );
+        const staleTime = new Date(baseTime - minute);
+        await fs.utimes(path.join(curDir, `${id}:2,S`), staleTime, staleTime);
+      } else {
+        await writeMessage(
+          id,
+          simpleMessage({ subject, body, date: date.toUTCString() }),
+          'cur'
+        );
+        await fs.utimes(path.join(curDir, id), fileTime, fileTime);
+      }
+    })
+  );
+
+  const opened = [];
+  const originalOpen = fs.open;
+  fs.open = async (filePath, ...args) => {
+    opened.push(path.basename(String(filePath)));
+    return originalOpen.call(fs, filePath, ...args);
+  };
+  let listed;
+  try {
+    listed = await mail.listMessages(LOCAL, 'inbox');
+  } finally {
+    fs.open = originalOpen;
+  }
+
+  // File time selects the newest 300 groups, 50..349. They have the newest
+  // Date headers only in reverse, so Date sorting must flip their order.
+  const expectedIds = Array.from(
+    { length: cap },
+    (_, offset) => idFor(offset + selectedStart)
+  );
+  assert.equal(listed.length, cap);
+  assert.deepEqual(listed.map((entry) => entry.id), expectedIds);
+
+  // The list reads each selected group once, plus the valid fallback copy.
+  // No older file (0..49) may be opened.
+  const expectedOpened = [...expectedIds, `${duplicateId}:2,S`].sort();
+  assert.deepEqual([...opened].sort(), expectedOpened);
+
+  const duplicate = listed.find((entry) => entry.id === duplicateId);
+  assert.equal(duplicate?.subject, `Bulk message ${duplicateIndex}`);
+  assert.equal(duplicate?.snippet, `Body for bulk message ${duplicateIndex}`);
+});
+
+test('mailbox pages reach messages past the 300 cap and report the real total', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 1, 1, 12, 0, 0);
+  const curDir = path.join(root, LOCAL, 'cur');
+
+  await Promise.all(
+    Array.from({ length: total }, async (_, index) => {
+      const id = `page-${String(index).padStart(3, '0')}`;
+      const timestamp = new Date(baseTime + index * 60000);
+      await writeMessage(
+        id,
+        simpleMessage({
+          subject: `Page message ${index}`,
+          body: `Body for page message ${index}`,
+          date: timestamp.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, id), timestamp, timestamp);
+    })
+  );
+
+  const page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const page2 = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+  const page3 = await mail.listMailboxPage(LOCAL, 'inbox', 3);
+  const beyond = await mail.listMailboxPage(LOCAL, 'inbox', 99);
+
+  assert.equal(page1.total, total);
+  assert.equal(page1.unread, total);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.pageSize, 300);
+  assert.equal(page1.totalPages, 3);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page1.hasNewer, false);
+  assert.equal(page1.hasOlder, true);
+  assert.equal(page1.messages[0].id, 'page-649');
+  assert.equal(page1.messages[299].id, 'page-350');
+
+  assert.equal(page2.total, total);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 3);
+  assert.equal(page2.messages.length, 300);
+  assert.equal(page2.hasNewer, true);
+  assert.equal(page2.hasOlder, true);
+  assert.equal(page2.messages[0].id, 'page-349');
+  assert.equal(page2.messages[299].id, 'page-050');
+
+  assert.equal(page3.total, total);
+  assert.equal(page3.page, 3);
+  assert.equal(page3.messages.length, 50);
+  assert.equal(page3.hasNewer, true);
+  assert.equal(page3.hasOlder, false);
+  assert.equal(page3.messages[0].id, 'page-049');
+  assert.equal(page3.messages[49].id, 'page-000');
+
+  assert.equal(beyond.page, 3);
+  assert.equal(beyond.messages.length, 50);
+  assert.deepEqual(beyond.messages.map((entry) => entry.id), page3.messages.map((entry) => entry.id));
+
+  const allIds = new Set([
+    ...page1.messages.map((entry) => entry.id),
+    ...page2.messages.map((entry) => entry.id),
+    ...page3.messages.map((entry) => entry.id)
+  ]);
+  assert.equal(allIds.size, total);
+
+  const loadedPage2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL('http://localhost/inbox?page=2')
+  });
+  assert.equal(loadedPage2.total, total);
+  assert.equal(loadedPage2.unread, total);
+  assert.equal(loadedPage2.page, 2);
+  assert.equal(loadedPage2.totalPages, 3);
+  assert.equal(loadedPage2.hasOlder, true);
+  assert.equal(loadedPage2.messages[0].id, 'page-349');
+
+  assert.equal(mail.parsePageParam(null), 1);
+  assert.equal(mail.parsePageParam('0'), 1);
+  assert.equal(mail.parsePageParam('2'), 2);
+  const loadedDefault = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL('http://localhost/inbox?page=bad')
+  });
+  assert.equal(loadedDefault.page, 1);
 });
 
 test('message size limit accepts the exact limit, rejects larger messages, and skips them in lists', async () => {

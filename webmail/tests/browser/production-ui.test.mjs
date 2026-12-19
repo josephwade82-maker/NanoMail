@@ -43,8 +43,21 @@ const SESSION_TOKEN = createSessionToken({
   avatar: ''
 });
 
-async function newPage({ authenticated = false, viewport = { width: 1280, height: 900 } } = {}) {
+async function newPage({
+  authenticated = false,
+  viewport = { width: 1280, height: 900 },
+  storedTheme
+} = {}) {
   const context = await browser.newContext({ viewport });
+  if (storedTheme) {
+    await context.addInitScript((value) => {
+      try {
+        window.localStorage.setItem('nanomail-theme', value);
+      } catch {
+        // Ignore blocked storage in the test browser.
+      }
+    }, storedTheme);
+  }
   if (authenticated) {
     await context.addCookies([
       {
@@ -306,6 +319,61 @@ test('production inbox lists messages and unread count', { timeout: 45000 }, asy
   }
 });
 
+test('production inbox pages past the 300-message cap and keeps the real total', { timeout: 60000 }, async () => {
+  const bulkDir = path.join(maildirRoot, 'alice', 'cur');
+  const bulkCount = 350;
+  const baseTime = Date.UTC(2020, 0, 1, 12, 0, 0);
+  const bulkIds = Array.from(
+    { length: bulkCount },
+    (_, index) => `bulk-${String(index).padStart(3, '0')}`
+  );
+  await Promise.all(
+    bulkIds.map(async (id, index) => {
+      const filePath = path.join(bulkDir, id);
+      const stamp = new Date(baseTime + index * 60000);
+      await fs.writeFile(
+        filePath,
+        rawMessage({
+          from: `Bulk Sender ${index} <bulk${index}@example.com>`,
+          to: 'Alice <alice@example.com>',
+          subject: `Bulk message ${index}`,
+          date: stamp.toUTCString(),
+          messageId: `${id}@example.com`,
+          body: `Bulk body ${index}`
+        }),
+        'utf8'
+      );
+      await fs.utimes(filePath, stamp, stamp);
+    })
+  );
+
+  const { context, page } = await newPage({ authenticated: true });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    await page.locator('.topbar .count', { hasText: '352 messages' }).waitFor();
+    await page.getByText('351 unread', { exact: true }).waitFor();
+    await page.getByText('Showing 1–300 of 352', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 300);
+    assert.equal(await page.getByText('Bulk message 0', { exact: true }).count(), 0);
+
+    await page.getByRole('link', { name: 'Load older', exact: true }).click();
+    await page.waitForURL(/\/inbox\?page=2$/);
+    await page.locator('.topbar .count', { hasText: '352 messages' }).waitFor();
+    await page.getByText('Showing 301–352 of 352', { exact: true }).waitFor();
+    await page.getByText('Bulk message 0', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 52);
+    assert.equal(
+      await page.getByRole('link', { name: 'Newer', exact: true }).getAttribute('href'),
+      '/inbox'
+    );
+    assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+  } finally {
+    await context.close();
+    await Promise.all(bulkIds.map((id) => fs.rm(path.join(bulkDir, id), { force: true })));
+  }
+});
+
 test('production compose form keeps values and shows validation errors', { timeout: 45000 }, async () => {
   const { context, page } = await newPage({ authenticated: true });
   try {
@@ -431,5 +499,245 @@ test('mobile layout fits the screen and stacks the inbox and login pages', { tim
     );
   } finally {
     await login.context.close();
+  }
+});
+
+test('theme picker restores a saved theme on load', { timeout: 45000 }, async () => {
+  const { context, page } = await newPage({ authenticated: true, storedTheme: 'aero' });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    await page.waitForFunction(
+      () => document.querySelector('meta[name="theme-color"]')?.getAttribute('content') === '#061426'
+    );
+    const restored = await page.evaluate(() => {
+      const root = document.documentElement;
+      const style = getComputedStyle(root);
+      return {
+        theme: root.dataset.theme ?? '',
+        background: style.getPropertyValue('--bg').trim().toLowerCase(),
+        colorScheme: style.colorScheme,
+        stored: localStorage.getItem('nanomail-theme'),
+        themeColor: document.querySelector('meta[name="theme-color"]')?.getAttribute('content')
+      };
+    });
+    assert.equal(restored.theme, 'aero');
+    assert.equal(restored.background, '#061426');
+    assert.match(restored.colorScheme, /dark/);
+    assert.equal(restored.stored, 'aero');
+    assert.equal(restored.themeColor, '#061426');
+
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Settings' }).waitFor();
+    const aero = page.locator('.theme-option').filter({ hasText: 'Dark Aero Glass' });
+    assert.equal(await aero.locator('input[type="radio"]').isChecked(), true);
+    await aero.getByText('Current', { exact: true }).waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('theme picker saves the chosen theme after reload', { timeout: 45000 }, async () => {
+  const { context, page } = await newPage({ authenticated: true });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => document.documentElement.hasAttribute('data-theme')),
+      false
+    );
+
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const candy = page.locator('.theme-option').filter({ hasText: 'CandyCrush Gloss' });
+    await candy.click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'candy');
+    assert.equal(await page.evaluate(() => localStorage.getItem('nanomail-theme')), 'candy');
+    assert.equal(await candy.locator('input[type="radio"]').isChecked(), true);
+    await candy.getByText('Current', { exact: true }).waitFor();
+    assert.equal(
+      await page.locator('meta[name="theme-color"]').getAttribute('content'),
+      '#34105e'
+    );
+
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    await page.waitForFunction(
+      () => document.querySelector('meta[name="theme-color"]')?.getAttribute('content') === '#34105e'
+    );
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'candy');
+    assert.equal(await page.evaluate(() => localStorage.getItem('nanomail-theme')), 'candy');
+    assert.equal(
+      await page.locator('meta[name="theme-color"]').getAttribute('content'),
+      '#34105e'
+    );
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const candyAfterReload = page.locator('.theme-option').filter({ hasText: 'CandyCrush Gloss' });
+    assert.equal(await candyAfterReload.locator('input[type="radio"]').isChecked(), true);
+    await candyAfterReload.getByText('Current', { exact: true }).waitFor();
+
+    await page.locator('.theme-option').filter({ hasText: 'Classic Light' }).click();
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-theme'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('nanomail-theme')), 'light');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(() => document.documentElement.hasAttribute('data-theme')),
+      false
+    );
+    assert.equal(
+      await page.locator('meta[name="theme-color"]').getAttribute('content'),
+      '#123b39'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('theme picker fits as a bottom sheet on mobile', { timeout: 60000 }, async () => {
+  const viewport = { width: 390, height: 844 };
+  const { context, page } = await newPage({ authenticated: true, viewport });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const panel = page.locator('.settings-panel');
+    await panel.waitFor();
+    const layout = await page.evaluate(() => {
+      const panelEl = document.querySelector('.settings-panel');
+      const panelRect = panelEl.getBoundingClientRect();
+      const css = getComputedStyle(panelEl);
+      const options = [...document.querySelectorAll('.theme-option')].map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height
+        };
+      });
+      return {
+        position: css.position,
+        bottom: css.bottom,
+        left: css.left,
+        right: css.right,
+        panel: {
+          left: panelRect.left,
+          right: panelRect.right,
+          top: panelRect.top,
+          bottom: panelRect.bottom,
+          width: panelRect.width,
+          height: panelRect.height
+        },
+        options,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight
+      };
+    });
+
+    assert.equal(layout.position, 'fixed');
+    assert.equal(layout.bottom, '12px');
+    assert.equal(layout.left, '12px');
+    assert.equal(layout.right, '12px');
+    assert.ok(Math.abs(layout.panel.left - 12) <= 1);
+    assert.ok(Math.abs(layout.panel.right - (layout.innerWidth - 12)) <= 1);
+    assert.ok(Math.abs(layout.panel.bottom - (layout.innerHeight - 12)) <= 1);
+    assert.ok(layout.panel.top >= 0);
+    assert.equal(layout.options.length, 4);
+    for (const option of layout.options) {
+      assert.ok(option.width > 250, `theme option is too narrow: ${option.width}`);
+      assert.ok(option.height > 30, `theme option is too short: ${option.height}`);
+      assert.ok(option.left >= layout.panel.left && option.right <= layout.panel.right + 1);
+      assert.ok(option.top >= layout.panel.top && option.bottom <= layout.panel.bottom + 1);
+    }
+    assert.ok(
+      layout.scrollWidth <= layout.innerWidth + 1,
+      `theme picker overflows horizontally: ${layout.scrollWidth} > ${layout.innerWidth}`
+    );
+
+    await page.locator('.theme-option').filter({ hasText: 'Dark Adwaita Glass' }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'adwaita');
+    const panelAfter = await panel.boundingBox();
+    assert.ok(panelAfter && panelAfter.x >= 0);
+    assert.ok(panelAfter.x + panelAfter.width <= viewport.width + 1);
+    assert.ok(panelAfter.y + panelAfter.height <= viewport.height + 1);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+      true
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('theme picker works with keyboard and keeps focus inside the dialog', { timeout: 45000 }, async () => {
+  const { context, page } = await newPage({ authenticated: true });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    const gear = page.getByRole('button', { name: 'Settings', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    await gear.focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('aria-label')),
+      'Settings'
+    );
+
+    await page.keyboard.press('Enter');
+    await dialog.waitFor();
+    assert.equal(await gear.getAttribute('aria-expanded'), 'true');
+    await page.waitForFunction(() => {
+      const active = document.activeElement;
+      return active instanceof HTMLInputElement && active.type === 'radio' && active.value === 'light';
+    });
+
+    await page.keyboard.press('ArrowDown');
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'aero');
+    assert.equal(await page.evaluate(() => localStorage.getItem('nanomail-theme')), 'aero');
+    assert.equal(
+      await page.evaluate(() => {
+        const active = document.activeElement;
+        return active instanceof HTMLInputElement ? active.value : '';
+      }),
+      'aero'
+    );
+    await page.locator('.theme-option').filter({ hasText: 'Dark Aero Glass' }).getByText('Current', { exact: true }).waitFor();
+
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(() =>
+      document.activeElement?.classList.contains('settings-close')
+    );
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(() => {
+      const active = document.activeElement;
+      return active instanceof HTMLInputElement && active.type === 'radio' && active.value === 'aero';
+    });
+
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await gear.getAttribute('aria-expanded'), 'false');
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute('aria-label') === 'Settings'
+    );
+
+    await page.keyboard.press('Space');
+    await dialog.waitFor();
+    await page.waitForFunction(() => {
+      const active = document.activeElement;
+      return active instanceof HTMLInputElement && active.type === 'radio' && active.value === 'aero';
+    });
+    await page.keyboard.press('Shift+Tab');
+    await page.waitForFunction(() =>
+      document.activeElement?.classList.contains('settings-close')
+    );
+    await page.keyboard.press('Enter');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await gear.getAttribute('aria-expanded'), 'false');
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute('aria-label') === 'Settings'
+    );
+  } finally {
+    await context.close();
   }
 });

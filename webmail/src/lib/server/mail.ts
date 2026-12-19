@@ -25,6 +25,7 @@ export { sanitizeHtml };
 
 const HOSTNAME = os.hostname().replace(/[^A-Za-z0-9.-]/g, '') || 'nanomail';
 const EMPTY_BUFFER = Buffer.alloc(0);
+const LIST_LIMIT = 300;
 const MEDIA_TYPE_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
 
 interface RawHeader {
@@ -619,6 +620,29 @@ async function listFileNames(dir: string): Promise<string[]> {
   }
 }
 
+interface ListedFile {
+  name: string;
+  filePath: string;
+  mtimeMs: number;
+}
+
+async function listFilesWithMtime(dir: string): Promise<ListedFile[]> {
+  const names = await listFileNames(dir);
+  const files = await Promise.all(
+    names.map(async (name) => {
+      const filePath = path.join(dir, name);
+      try {
+        const stat = await fs.stat(filePath);
+        return { name, filePath, mtimeMs: stat.mtimeMs };
+      } catch (err) {
+        if (isMissingFileError(err)) return null;
+        throw err;
+      }
+    })
+  );
+  return files.filter((file): file is ListedFile => file !== null);
+}
+
 interface LocatedFile {
   dir: string;
   name: string;
@@ -681,42 +705,62 @@ async function readMessageFile(filePath: string) {
   }
 }
 
+interface MessageCopy {
+  name: string;
+  inNew: boolean;
+  filePath: string;
+  mtimeMs: number;
+}
+
+interface MessageGroup {
+  base: string;
+  copies: MessageCopy[];
+  newestMtime: number;
+}
+
 export async function listMessages(local: string, folder: MailFolder): Promise<MailSummary[]> {
   const dir = boxDir(local, folder);
-  const files: { name: string; inNew: boolean; filePath: string }[] = [];
-  for (const name of await listFileNames(path.join(dir, 'new'))) {
-    files.push({ name, inNew: true, filePath: path.join(dir, 'new', name) });
+  const files: MessageCopy[] = [];
+  for (const file of await listFilesWithMtime(path.join(dir, 'new'))) {
+    files.push({ name: file.name, inNew: true, filePath: file.filePath, mtimeMs: file.mtimeMs });
   }
-  for (const name of await listFileNames(path.join(dir, 'cur'))) {
-    files.push({ name, inNew: false, filePath: path.join(dir, 'cur', name) });
+  for (const file of await listFilesWithMtime(path.join(dir, 'cur'))) {
+    files.push({ name: file.name, inNew: false, filePath: file.filePath, mtimeMs: file.mtimeMs });
   }
 
-  const groups = new Map<string, typeof files>();
+  const groups = new Map<string, MessageGroup>();
   for (const file of files) {
     const base = baseName(file.name);
     const group = groups.get(base);
-    if (group) group.push(file);
-    else groups.set(base, [file]);
+    if (group) {
+      group.copies.push(file);
+      if (file.mtimeMs > group.newestMtime) group.newestMtime = file.mtimeMs;
+    } else {
+      groups.set(base, { base, copies: [file], newestMtime: file.mtimeMs });
+    }
   }
-  const entries = [...groups.entries()];
+  // Keep only the newest candidates before reading and parsing message bodies.
+  const candidates = [...groups.values()]
+    .sort((a, b) => b.newestMtime - a.newestMtime || b.base.localeCompare(a.base))
+    .slice(0, LIST_LIMIT);
+
   const messages: MailSummary[] = [];
   let next = 0;
-  const workerCount = Math.min(entries.length, mailConcurrency());
+  const workerCount = Math.min(candidates.length, mailConcurrency());
   const workers = Array.from({ length: workerCount }, async () => {
     while (true) {
       const index = next;
       next += 1;
-      if (index >= entries.length) return;
-      const entry = entries[index];
-      if (!entry) return;
-      const [base, copies] = entry;
-      for (const file of copies) {
+      if (index >= candidates.length) return;
+      const candidate = candidates[index];
+      if (!candidate) return;
+      for (const file of candidate.copies) {
         try {
           const summary = await withMailReadSlot(async () => {
             const { raw, stat } = await readMessageFile(file.filePath);
             const parsed = parseMail(raw, 'summary');
             const unread = file.inNew || !flagsOf(file.name).includes('S');
-            return summarize(base, raw.length, parsed, unread, stat.mtimeMs);
+            return summarize(candidate.base, raw.length, parsed, unread, stat.mtimeMs);
           });
           messages.push(summary);
           break;
@@ -729,7 +773,7 @@ export async function listMessages(local: string, folder: MailFolder): Promise<M
   await Promise.all(workers);
 
   messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
-  return messages.slice(0, 300);
+  return messages.slice(0, LIST_LIMIT);
 }
 
 export async function getMessage(

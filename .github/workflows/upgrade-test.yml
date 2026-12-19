@@ -1,0 +1,45 @@
+name: Scheduled upgrade test
+
+on:
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: Test upgrade and backup restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Pull previous image
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE:latest"
+          echo "PREVIOUS_IMAGE=$IMAGE:latest" >> "$GITHUB_ENV"
+
+      - name: Build new image
+        run: |
+          set -euo pipefail
+          docker build --pull --no-cache --tag nanomail:upgrade-new .
+          echo "NEW_IMAGE=nanomail:upgrade-new" >> "$GITHUB_ENV"
+
+      - name: Run upgrade and restore test
+        env:
+          NANOMAIL_PREVIOUS_IMAGE: ${{ env.PREVIOUS_IMAGE }}
+          NANOMAIL_NEW_IMAGE: ${{ env.NEW_IMAGE }}
+        run: ./scripts/upgrade-test.sh

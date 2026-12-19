@@ -28,6 +28,7 @@ scripts/backup-restore.sh  Backs up and restores mail files, DKIM keys and sende
 scripts/cloudflare-dns.sh  Runs one Cloudflare DNS sync in the running container
 scripts/smoke-test.sh      Builds and runs an isolated Compose stack and runs all smoke checks
 scripts/e2e-test.sh        Alias for smoke-test.sh
+scripts/upgrade-test.sh    Tests an image upgrade on the same volumes and restores an old backup
 scripts/integration-test.sh Mail-server integration checks for a running Compose stack
 webmail/                    SvelteKit webmail app (adapter-node)
 ```
@@ -492,6 +493,20 @@ It waits for the container health endpoint, then runs the checks inside the `mai
 - Mail sent through the internal relay gets a `DKIM-Signature` for `MAIL_DOMAIN` (selector `mail`, `rsa-sha256`), and the signature verifies against `dkim-value.txt`.
 
 The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. It disables Cloudflare DNS automation so it never changes real DNS records. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack and its volumes. It also removes the image when it built one. `./scripts/e2e-test.sh` is kept as an alias for the same script.
+
+## Upgrade test
+
+The upgrade test starts the previous image, adds sample mail and a sender-list entry, backs up the data, then starts the new image on the same Compose volumes. It checks health and mail access, restores the old backup on the new image, and checks that the restore removed data written after the upgrade.
+
+Pull or build both images first, then run the script from the repository root:
+
+```bash
+NANOMAIL_PREVIOUS_IMAGE=ghcr.io/josephwade82-maker/nanomail:latest \
+NANOMAIL_NEW_IMAGE=nanomail:local \
+./scripts/upgrade-test.sh
+```
+
+The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. The scheduled **Scheduled upgrade test** workflow runs this test with the published `:latest` image and a fresh build from the default branch.
 
 ## Integration tests
 

@@ -1364,6 +1364,67 @@ test('saved mailbox validation results are reused after a restart', async () => 
   }
 });
 
+test('saved validation cache ignores invalid results from an older parser revision', async () => {
+  setLimits({ messageSize: '64K', parts: '2' });
+  const stamp = new Date(Date.UTC(2026, 9, 1, 13, 0, 0));
+  await writeMessage(
+    'parser-cache-valid:2,S',
+    simpleMessage({
+      subject: 'Parser cache valid',
+      body: 'Readable after parser change',
+      date: stamp.toUTCString()
+    }),
+    'cur'
+  );
+  await fs.utimes(path.join(root, LOCAL, 'cur', 'parser-cache-valid:2,S'), stamp, stamp);
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(first.total, 1);
+  assert.equal(first.messages[0].id, 'parser-cache-valid');
+
+  const cacheDir = path.join(root, '.nanomail-cache');
+  const cacheName = (await fs.readdir(cacheDir)).find(
+    (name) => name.startsWith('validation-') && name.endsWith('.json')
+  );
+  assert.ok(cacheName, 'expected a saved validation cache file');
+  const cachePath = path.join(cacheDir, cacheName);
+  const cache = JSON.parse(await fs.readFile(cachePath, 'utf8'));
+  const keyParts = String(cache.validationKey).split(':');
+  assert.equal(keyParts.length, 3, 'validation key should include parser revision, size, and part limits');
+  const [revision, bytes, parts] = keyParts.map(Number);
+  assert.ok(revision >= 1);
+  assert.equal(bytes, 64 * 1024);
+  assert.equal(parts, 2);
+  assert.equal(cache.entries.length, 1);
+  assert.equal(cache.entries[0].valid, true);
+
+  await fs.writeFile(
+    cachePath,
+    JSON.stringify({
+      version: cache.version,
+      validationKey: `${revision - 1}:${bytes}:${parts}`,
+      entries: [
+        {
+          base: cache.entries[0].base,
+          signature: cache.entries[0].signature,
+          valid: false
+        }
+      ]
+    })
+  );
+
+  const restarted = await vite.ssrLoadModule('/src/lib/server/mail.ts?restart=parser-revision');
+  const loaded = await restarted.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(loaded.total, 1);
+  assert.equal(loaded.messages.length, 1);
+  assert.equal(loaded.messages[0].id, 'parser-cache-valid');
+
+  const refreshed = JSON.parse(await fs.readFile(cachePath, 'utf8'));
+  assert.equal(refreshed.validationKey, cache.validationKey);
+  assert.equal(refreshed.entries.length, 1);
+  assert.equal(refreshed.entries[0].valid, true);
+});
+
 test('saved validation results refresh after file changes and limit changes', async () => {
   setLimits({ messageSize: '64K', parts: '2' });
   const baseTime = Date.UTC(2026, 9, 2, 12, 0, 0);

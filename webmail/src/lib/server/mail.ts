@@ -30,6 +30,7 @@ const LIST_LIMIT = 300;
 const LIST_CACHE_MAX_ENTRIES = 64;
 const SUMMARY_CACHE_MAX_ENTRIES = 4096;
 const VALIDATION_CACHE_VERSION = 2;
+const PARSER_REVISION = 1;
 const VALIDATION_CACHE_DIR = '.nanomail-cache';
 const HEADER_CHUNK_SIZE = 256;
 const MIME_HEADER_LIMIT = 32 * 1024;
@@ -1595,7 +1596,7 @@ function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
 
 async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
   const listing = await readMailboxListing(dir);
-  const validationKey = `${maxMessageBytes()}:${maxMimeParts()}`;
+  const validationKey = `${PARSER_REVISION}:${maxMessageBytes()}:${maxMimeParts()}`;
   const cached = mailboxIndexCache.get(dir);
   if (
     cached &&

@@ -446,22 +446,6 @@ test('mailbox pages, markers, ranges, and rows follow message Date over file tim
   assert.equal(page3.messages[49].id, ids[0]);
   assert.equal(page3.rangeStart, 600);
   assert.equal(page3.rangeEnd, 649);
-  assert.ok(page3.newerMarker);
-
-  const backToPage2 = await inboxRoute.load({
-    locals: { user: { local: LOCAL } },
-    url: new URL(
-      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(page1.snapshot)}&newerThan=${encodeURIComponent(page3.newerMarker)}`
-    )
-  });
-  assert.equal(backToPage2.page, 2);
-  assert.equal(backToPage2.total, total - 1);
-  assert.equal(backToPage2.rangeStart, 300);
-  assert.equal(backToPage2.rangeEnd, 599);
-  assert.deepEqual(
-    backToPage2.messages.map((entry) => entry.id),
-    page2.messages.map((entry) => entry.id)
-  );
 
   const fresh = await mail.listMailboxPage(LOCAL, 'inbox', 1);
   assert.equal(fresh.total, total);
@@ -1051,6 +1035,69 @@ test('page markers keep later pages stable after an earlier inbox message is del
   );
 });
 
+test('backward page markers do not repeat a message after a middle-page delete', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 10, 2, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-middle',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const page2 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    2,
+    first.snapshot,
+    first.olderMarker
+  );
+  assert.equal(page2.messages.length, 300);
+  assert.equal(page2.messages[0].id, ids[349]);
+  assert.equal(page2.messages[299].id, ids[50]);
+
+  const deletedId = ids[200];
+  await fs.rm(path.join(root, LOCAL, 'cur', `${deletedId}:2,S`));
+
+  const page3 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=3&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(page2.olderMarker)}`
+    )
+  });
+  assert.equal(page3.total, total - 1);
+  assert.deepEqual(
+    page3.messages.map((entry) => entry.id),
+    ids.slice(0, 50).reverse()
+  );
+  assert.equal(page3.rangeStart, 600);
+  assert.equal(page3.rangeEnd, 649);
+  assert.ok(page3.newerMarker);
+
+  const back = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(first.snapshot)}&newerThan=${encodeURIComponent(page3.newerMarker)}`
+    )
+  });
+  assert.equal(back.total, total - 1);
+  assert.equal(back.page, 2);
+  assert.equal(back.messages.length, 299);
+  assert.equal(back.messages[0].id, ids[349]);
+  assert.equal(back.messages[298].id, ids[50]);
+  assert.equal(back.messages.some((entry) => entry.id === deletedId), false);
+  assert.equal(back.messages.some((entry) => entry.id === ids[350]), false);
+  assert.equal(back.rangeStart, 301);
+  assert.equal(back.rangeEnd, 599);
+
+  const combined = [...first.messages, ...back.messages, ...page3.messages];
+  assert.equal(combined.length, total - 1);
+  assert.equal(new Set(combined.map((entry) => entry.id)).size, total - 1);
+});
+
 test('full anchored page reports the actual range after an earlier message moves', async () => {
   setLimits({ messageSize: '64K' });
   const total = 650;
@@ -1423,6 +1470,51 @@ test('saved validation cache ignores invalid results from an older parser revisi
   assert.equal(refreshed.validationKey, cache.validationKey);
   assert.equal(refreshed.entries.length, 1);
   assert.equal(refreshed.entries[0].valid, true);
+});
+
+test('saved validation cache ignores message dates outside the valid Date range', async () => {
+  setLimits({ messageSize: '64K', parts: '2' });
+  const baseTime = Date.UTC(2026, 9, 1, 14, 0, 0);
+  const curDir = path.join(root, LOCAL, 'cur');
+  for (const [id, minutes, subject] of [
+    ['bad-date-older', 0, 'Older date message'],
+    ['bad-date-newer', 1, 'Newer date message']
+  ]) {
+    const idName = `${id}:2,S`;
+    const stamp = new Date(baseTime + minutes * 60000);
+    await writeMessage(
+      idName,
+      simpleMessage({ subject, body: subject, date: stamp.toUTCString() }),
+      'cur'
+    );
+    await fs.utimes(path.join(curDir, idName), stamp, stamp);
+  }
+
+  await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const cacheDir = path.join(root, '.nanomail-cache');
+  const cacheName = (await fs.readdir(cacheDir)).find(
+    (name) => name.startsWith('validation-') && name.endsWith('.json')
+  );
+  assert.ok(cacheName, 'expected a saved validation cache file');
+  const cachePath = path.join(cacheDir, cacheName);
+  const cache = JSON.parse(await fs.readFile(cachePath, 'utf8'));
+  const olderEntry = cache.entries.find((entry) => entry.base === 'bad-date-older');
+  assert.ok(olderEntry);
+  olderEntry.dateMs = 9_000_000_000_000_000;
+  await fs.writeFile(cachePath, JSON.stringify(cache));
+
+  const restarted = await vite.ssrLoadModule('/src/lib/server/mail.ts?restart=invalid-saved-date');
+  const loaded = await restarted.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.deepEqual(
+    loaded.messages.map((entry) => entry.id),
+    ['bad-date-newer', 'bad-date-older']
+  );
+  assert.equal(loaded.messages[0].subject, 'Newer date message');
+
+  const refreshed = JSON.parse(await fs.readFile(cachePath, 'utf8'));
+  const refreshedOlder = refreshed.entries.find((entry) => entry.base === 'bad-date-older');
+  assert.ok(refreshedOlder);
+  assert.equal(refreshedOlder.dateMs, baseTime);
 });
 
 test('saved validation results refresh after file changes and limit changes', async () => {

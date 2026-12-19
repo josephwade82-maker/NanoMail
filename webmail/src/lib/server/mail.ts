@@ -1062,19 +1062,16 @@ async function validateMultipartBody(
 // Single-part messages can be checked from their headers without reading the
 // body. Multipart messages scan boundary lines in chunks and stop when the part
 // limit is exceeded, without loading the whole message into memory.
-interface CopyValidation {
-  valid: boolean;
-  dateMs: number;
-}
+type CopyValidation = { valid: true; dateMs: number } | { valid: false };
 
 async function validateMessageCopy(filePath: string): Promise<CopyValidation> {
   const limit = maxMessageBytes();
   const handle = await fs.open(filePath, 'r');
   try {
     const stat = await handle.stat();
-    if (stat.size > limit) return { valid: false, dateMs: 0 };
+    if (stat.size > limit) return { valid: false };
     const header = await readHeaderBlock(handle, stat.size);
-    if (!header) return { valid: false, dateMs: 0 };
+    if (!header) return { valid: false };
     const headerText = header.toString('latin1');
     const separator = headerSeparator(headerText);
     const headers = parseHeaderBlock(separator ? headerText.slice(0, separator.index) : headerText);
@@ -1089,7 +1086,7 @@ async function validateMessageCopy(filePath: string): Promise<CopyValidation> {
       header.length,
       stat.size
     );
-    return { valid, dateMs: valid ? dateMs : 0 };
+    return valid ? { valid: true, dateMs } : { valid: false };
   } finally {
     await handle.close();
   }
@@ -1107,7 +1104,6 @@ interface MessageCopy {
 interface MessageGroup {
   base: string;
   copies: MessageCopy[];
-  newestMtime: number;
   dateMs: number;
 }
 
@@ -1202,7 +1198,8 @@ async function readSavedValidation(
         if (
           typeof entry.unread !== 'boolean' ||
           typeof entry.dateMs !== 'number' ||
-          !Number.isFinite(entry.dateMs)
+          !Number.isFinite(entry.dateMs) ||
+          !Number.isFinite(new Date(entry.dateMs).getTime())
         ) {
           continue;
         }
@@ -1339,6 +1336,11 @@ interface PagePosition {
   base: string;
 }
 
+interface PageRange {
+  first: PagePosition;
+  last: PagePosition;
+}
+
 function compareGroupOrder(a: PagePosition, b: PagePosition): number {
   if (a.dateMs !== b.dateMs) return b.dateMs - a.dateMs;
   return a.base === b.base ? 0 : a.base < b.base ? 1 : -1;
@@ -1350,25 +1352,50 @@ function encodePagePosition(position: PagePosition): string {
   );
 }
 
-function parsePagePosition(value: string | null): PagePosition | null {
-  if (!value || value.length > 1024) return null;
+function encodePageRange(first: PagePosition, last: PagePosition): string {
+  return Buffer.from(
+    JSON.stringify([first.dateMs, first.base, last.dateMs, last.base]),
+    'utf8'
+  ).toString('base64url');
+}
+
+function parseMarkerParts(value: string | null): unknown[] | null {
+  if (!value || value.length > 2048) return null;
   try {
     const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 2 &&
-      typeof parsed[0] === 'number' &&
-      Number.isFinite(parsed[0]) &&
-      typeof parsed[1] === 'string' &&
-      parsed[1].length > 0 &&
-      parsed[1].length <= 512
-    ) {
-      return { dateMs: parsed[0], base: parsed[1] };
-    }
+    return Array.isArray(parsed) ? parsed : null;
   } catch {
     // Ignore a malformed marker and use the live mailbox order.
+    return null;
   }
-  return null;
+}
+
+function parsePositionAt(parts: unknown[], offset: number): PagePosition | null {
+  const dateMs = parts[offset];
+  const base = parts[offset + 1];
+  if (
+    typeof dateMs !== 'number' ||
+    !Number.isFinite(dateMs) ||
+    typeof base !== 'string' ||
+    base.length === 0 ||
+    base.length > 512
+  ) {
+    return null;
+  }
+  return { dateMs, base };
+}
+
+function parsePagePosition(value: string | null): PagePosition | null {
+  const parts = parseMarkerParts(value);
+  return parts?.length === 2 ? parsePositionAt(parts, 0) : null;
+}
+
+function parsePageRange(value: string | null): PageRange | null {
+  const parts = parseMarkerParts(value);
+  if (parts?.length !== 4) return null;
+  const first = parsePositionAt(parts, 0);
+  const last = parsePositionAt(parts, 2);
+  return first && last ? { first, last } : null;
 }
 
 function isUnreadCopy(file: MessageCopy): boolean {
@@ -1489,8 +1516,7 @@ async function validateMailboxGroups(
       const group = groups[index];
       if (!group) return;
       const eligible = group.copies.filter((copy) => copy.size <= maxBytes);
-      let unread: boolean | null = null;
-      let dateMs: number | null = null;
+      let matched: { unread: boolean; dateMs: number } | null = null;
       let transientFailure = false;
       for (const copy of eligible) {
         try {
@@ -1498,8 +1524,7 @@ async function validateMailboxGroups(
             withMailReadSlot(() => validateMessageCopy(copy.filePath))
           );
           if (checked.valid) {
-            unread = isUnreadCopy(copy);
-            dateMs = checked.dateMs;
+            matched = { unread: isUnreadCopy(copy), dateMs: checked.dateMs };
             break;
           }
         } catch (err) {
@@ -1507,7 +1532,7 @@ async function validateMailboxGroups(
           // Try another copy with the same base name.
         }
       }
-      if (unread === null) {
+      if (!matched) {
         if (transientFailure) {
           invalid.delete(group.base);
           unreadOverrides.delete(group.base);
@@ -1516,12 +1541,12 @@ async function validateMailboxGroups(
           unreadOverrides.delete(group.base);
         }
       } else {
-        group.dateMs = dateMs ?? group.newestMtime;
+        group.dateMs = matched.dateMs;
         invalid.delete(group.base);
         unreadOverrides.set(group.base, {
           signature: group.signature,
-          unread,
-          dateMs: group.dateMs
+          unread: matched.unread,
+          dateMs: matched.dateMs
         });
       }
     }
@@ -1543,17 +1568,9 @@ async function readMailboxIndex(
     const group = groups.get(base);
     if (group) {
       group.copies.push(file);
-      if (file.mtimeMs > group.newestMtime) {
-        group.newestMtime = file.mtimeMs;
-        group.dateMs = file.mtimeMs;
-      }
+      if (file.mtimeMs > group.dateMs) group.dateMs = file.mtimeMs;
     } else {
-      groups.set(base, {
-        base,
-        copies: [file],
-        newestMtime: file.mtimeMs,
-        dateMs: file.mtimeMs
-      });
+      groups.set(base, { base, copies: [file], dateMs: file.mtimeMs });
     }
   }
   const indexedGroups: IndexedMessageGroup[] = [...groups.values()].map((group) => ({
@@ -1653,18 +1670,25 @@ export async function listMailboxPage(
     : groups;
   const knownTotal = visibleGroups.length;
   const knownTotalPages = Math.max(1, Math.ceil(knownTotal / LIST_LIMIT));
-  const olderKey = parsePagePosition(requestedOlderThan);
-  const newerKey = parsePagePosition(requestedNewerThan);
-  const hasMarker = olderKey !== null || newerKey !== null;
+  const olderRange = parsePageRange(requestedOlderThan);
+  const olderKey = olderRange?.last ?? parsePagePosition(requestedOlderThan);
+  const newerRange = parsePageRange(requestedNewerThan);
+  const newerKey = newerRange ? null : parsePagePosition(requestedNewerThan);
+  const hasMarker = olderKey !== null || newerKey !== null || newerRange !== null;
   const requested =
     Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const page = hasMarker ? requested : Math.min(requested, knownTotalPages);
   const candidates = hasMarker
-    ? visibleGroups.filter(
-        (group) =>
-          (!olderKey || compareGroupOrder(olderKey, group) < 0) &&
-          (!newerKey || compareGroupOrder(newerKey, group) > 0)
-      )
+    ? visibleGroups.filter((group) => {
+        if (olderKey && compareGroupOrder(olderKey, group) >= 0) return false;
+        if (newerRange) {
+          return (
+            compareGroupOrder(newerRange.first, group) <= 0 &&
+            compareGroupOrder(group, newerRange.last) <= 0
+          );
+        }
+        return !newerKey || compareGroupOrder(newerKey, group) > 0;
+      })
     : visibleGroups;
   let next = 0;
   if (newerKey && !olderKey) {
@@ -1821,8 +1845,13 @@ export async function listMailboxPage(
     pageSize: LIST_LIMIT,
     totalPages,
     snapshot,
-    olderMarker: lastIncluded ? encodePagePosition(lastIncluded) : null,
-    newerMarker: firstIncluded ? encodePagePosition(firstIncluded) : null,
+    olderMarker:
+      firstIncluded && lastIncluded ? encodePageRange(firstIncluded, lastIncluded) : null,
+    newerMarker: olderRange
+      ? encodePageRange(olderRange.first, olderRange.last)
+      : firstIncluded
+        ? encodePagePosition(firstIncluded)
+        : null,
     rangeStart,
     rangeEnd
   };

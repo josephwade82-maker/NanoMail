@@ -72,7 +72,7 @@ Portainer cannot reliably build an image from a Git stack. Use `docker-compose.y
      ```
 
      Run the command from a checkout of this repository on the Docker host. If Portainer manages a remote Docker host, build the image there or push it to a registry instead.
-   - Or use the image published by CI for `linux/amd64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On another architecture, build the image on that host.
+   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On another architecture, build the image on that host.
 
 2. In Portainer, open **Stacks → Add stack**:
    - For **Git repository**, select the repository and branch and keep **Compose path** as `docker-compose.yml`.
@@ -479,7 +479,7 @@ Run the smoke test on a host with Docker Engine and the Docker Compose v2 plugin
 ./scripts/smoke-test.sh
 ```
 
-The script builds the image from the current checkout and starts the Compose stack as an isolated project. It uses a unique image, container, network and volumes. It does not read `.env` or touch a running Compose stack, and it binds the stack's ports to random loopback ports so fixed host ports are not needed. The host must support loop devices (`modprobe loop` if needed), like the normal Compose stack.
+By default, the script builds the image from the current checkout and starts the Compose stack as an isolated project. Set `NANOMAIL_SMOKE_IMAGE` to a local image name to test an existing image without building another one. The script uses a unique container, network and volumes. It does not read `.env` or touch a running Compose stack, and it binds the stack's ports to random loopback ports so fixed host ports are not needed. The host must support loop devices (`modprobe loop` if needed), like the normal Compose stack.
 
 It waits for the container health endpoint, then runs the checks inside the `mailserver` container:
 
@@ -491,7 +491,7 @@ It waits for the container health endpoint, then runs the checks inside the `mai
 - Greylisting delays the first contact from a new external sender and accepts the retry after the timeout.
 - Mail sent through the internal relay gets a `DKIM-Signature` for `MAIL_DOMAIN` (selector `mail`, `rsa-sha256`), and the signature verifies against `dkim-value.txt`.
 
-The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. It disables Cloudflare DNS automation so it never changes real DNS records. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack, its volumes and the test image. `./scripts/e2e-test.sh` is kept as an alias for the same script.
+The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. It disables Cloudflare DNS automation so it never changes real DNS records. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack and its volumes. It also removes the image when it built one. `./scripts/e2e-test.sh` is kept as an alias for the same script.
 
 ## Integration tests
 

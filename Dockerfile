@@ -1,6 +1,7 @@
 # NanoMail - Alpine Linux mail server + Svelte webmail + RSPAMD
-# Stage 1: build the SvelteKit webmail client
-FROM node:22-alpine AS webbuild
+# Stage 1: build the SvelteKit webmail client on the build host.
+# The webmail output is static JavaScript and does not depend on the target CPU.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS webbuild
 WORKDIR /app
 COPY webmail/package.json webmail/package-lock.json ./
 RUN npm ci

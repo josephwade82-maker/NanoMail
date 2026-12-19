@@ -2,6 +2,7 @@
 # NanoMail smoke test.
 # Builds the image, starts the Compose stack as an isolated project, waits for
 # the health endpoint, then runs the mail-server checks inside the container.
+# Set NANOMAIL_SMOKE_IMAGE to test an existing local image instead of building.
 # Usage: ./scripts/smoke-test.sh
 set -eu
 
@@ -32,10 +33,21 @@ smoke_hostname=${NANOMAIL_SMOKE_HOSTNAME:-${NANOMAIL_E2E_HOSTNAME:-mail.$smoke_d
 smoke_timeout=${NANOMAIL_SMOKE_TIMEOUT:-${NANOMAIL_E2E_TIMEOUT:-180}}
 smoke_storage_size=${NANOMAIL_SMOKE_STORAGE_SIZE:-${NANOMAIL_E2E_STORAGE_SIZE:-256M}}
 smoke_keep=${NANOMAIL_SMOKE_KEEP:-${NANOMAIL_E2E_KEEP:-0}}
+smoke_image=${NANOMAIL_SMOKE_IMAGE:-}
 run_id=$(date +%s)-$$
 project="nanomail-smoke-$run_id"
-image="nanomail:smoke-$run_id"
 container="nanomail-smoke-$run_id"
+if [ -n "$smoke_image" ]; then
+  if ! docker image inspect "$smoke_image" >/dev/null 2>&1; then
+    echo "error: image $smoke_image is not available" >&2
+    exit 2
+  fi
+  image="$smoke_image"
+  remove_image=0
+else
+  image="nanomail:smoke-$run_id"
+  remove_image=1
+fi
 
 # Do not read the host's .env file or touch a running stack's image, container
 # or volumes. Compose interpolates these values from the environment.
@@ -93,7 +105,9 @@ cleanup() {
     echo "Kept Compose project $project, container $container and image $image"
   else
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
-    docker image rm "$image" >/dev/null 2>&1 || true
+    if [ "$remove_image" = "1" ]; then
+      docker image rm "$image" >/dev/null 2>&1 || true
+    fi
   fi
   exit "$status"
 }
@@ -101,8 +115,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "== Building $image"
-docker build --tag "$image" "$REPO_ROOT"
+if [ "$remove_image" = "1" ]; then
+  echo "== Building $image"
+  docker build --tag "$image" "$REPO_ROOT"
+else
+  echo "== Using prebuilt image $image"
+fi
 
 echo "== Starting Compose project $project"
 compose up --detach

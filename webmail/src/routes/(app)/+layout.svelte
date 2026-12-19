@@ -16,6 +16,20 @@
     theme = readStoredTheme();
   });
 
+  $effect(() => {
+    if (!settingsOpen) return;
+    const root = document.documentElement;
+    const body = document.body;
+    const previousRootOverflow = root.style.overflow;
+    const previousBodyOverflow = body.style.overflow;
+    root.style.overflow = 'hidden';
+    body.style.overflow = 'hidden';
+    return () => {
+      root.style.overflow = previousRootOverflow;
+      body.style.overflow = previousBodyOverflow;
+    };
+  });
+
   function chooseTheme(id: ThemeId) {
     theme = id;
     applyTheme(id);
@@ -88,7 +102,11 @@
 <svelte:window onkeydown={onWindowKeydown} />
 
 <div class="shell">
-  <aside class="sidebar">
+  <aside
+    class="sidebar"
+    inert={settingsOpen}
+    aria-hidden={settingsOpen ? 'true' : undefined}
+  >
     <a class="sidebar-brand" href="/inbox">
       <span class="badge" aria-hidden="true">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none">
@@ -195,6 +213,8 @@
       class="settings-backdrop"
       type="button"
       aria-label="Close settings"
+      aria-hidden="true"
+      tabindex="-1"
       onclick={() => void closeSettings()}
     ></button>
     <div
@@ -240,7 +260,11 @@
     </div>
   {/if}
 
-  <div class="main">
+  <div
+    class="main"
+    inert={settingsOpen}
+    aria-hidden={settingsOpen ? 'true' : undefined}
+  >
     {@render children()}
   </div>
 </div>

@@ -899,7 +899,7 @@ test('theme picker works with keyboard and keeps focus inside the dialog', { tim
   try {
     await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
     await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
-    const gear = page.getByRole('button', { name: 'Settings', exact: true });
+    const gear = page.locator('button[aria-label="Settings"]');
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await gear.focus();
     assert.equal(
@@ -960,6 +960,87 @@ test('theme picker works with keyboard and keeps focus inside the dialog', { tim
     await page.waitForFunction(
       () => document.activeElement?.getAttribute('aria-label') === 'Settings'
     );
+  } finally {
+    await context.close();
+  }
+});
+
+test('settings dialog locks background scrolling and hides the page from screen readers', { timeout: 45000 }, async () => {
+  const viewport = { width: 390, height: 420 };
+  const { context, page } = await newPage({ authenticated: true, viewport });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    const dimensions = await page.evaluate(() => ({
+      scrollHeight: document.documentElement.scrollHeight,
+      innerHeight: window.innerHeight
+    }));
+    assert.ok(
+      dimensions.scrollHeight > dimensions.innerHeight + 100,
+      'page should be scrollable before opening settings'
+    );
+    assert.equal(await page.getByRole('navigation', { name: 'Mail folders' }).count(), 1);
+    assert.equal(await page.getByRole('heading', { name: 'Inbox', exact: true }).count(), 1);
+
+    const gear = page.getByRole('button', { name: 'Settings', exact: true });
+    await gear.focus();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    await dialog.waitFor();
+    await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'radio');
+
+    const locked = await page.evaluate(() => ({
+      rootOverflow: getComputedStyle(document.documentElement).overflow,
+      bodyOverflow: getComputedStyle(document.body).overflow,
+      sidebarInert: document.querySelector('.sidebar')?.inert,
+      mainInert: document.querySelector('.main')?.inert,
+      sidebarHidden: document.querySelector('.sidebar')?.getAttribute('aria-hidden'),
+      mainHidden: document.querySelector('.main')?.getAttribute('aria-hidden')
+    }));
+    assert.equal(locked.rootOverflow, 'hidden');
+    assert.equal(locked.bodyOverflow, 'hidden');
+    assert.equal(locked.sidebarInert, true);
+    assert.equal(locked.mainInert, true);
+    assert.equal(locked.sidebarHidden, 'true');
+    assert.equal(locked.mainHidden, 'true');
+
+    assert.equal(await page.getByRole('heading', { name: 'Inbox', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('navigation', { name: 'Mail folders' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Settings', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Close settings', exact: true }).count(), 1);
+    assert.equal(await dialog.getByRole('radio').count(), 4);
+
+    const yBeforeWheel = await page.evaluate(() => window.scrollY);
+    await page.mouse.move(10, 10);
+    await page.mouse.wheel(0, 300);
+    await page.keyboard.press('PageDown');
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => window.scrollY), yBeforeWheel);
+
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    const restored = await page.evaluate(() => ({
+      rootOverflow: document.documentElement.style.overflow,
+      bodyOverflow: document.body.style.overflow,
+      sidebarInert: document.querySelector('.sidebar')?.inert,
+      mainInert: document.querySelector('.main')?.inert,
+      sidebarHidden: document.querySelector('.sidebar')?.getAttribute('aria-hidden'),
+      mainHidden: document.querySelector('.main')?.getAttribute('aria-hidden')
+    }));
+    assert.equal(restored.rootOverflow, '');
+    assert.equal(restored.bodyOverflow, '');
+    assert.equal(restored.sidebarInert, false);
+    assert.equal(restored.mainInert, false);
+    assert.equal(restored.sidebarHidden, null);
+    assert.equal(restored.mainHidden, null);
+    assert.equal(await page.getByRole('heading', { name: 'Inbox', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('navigation', { name: 'Mail folders' }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: 'Settings', exact: true }).count(), 1);
+
+    const yAfterClose = await page.evaluate(() => window.scrollY);
+    await page.mouse.move(10, 10);
+    await page.mouse.wheel(0, 300);
+    await page.waitForFunction((before) => window.scrollY > before, yAfterClose);
   } finally {
     await context.close();
   }

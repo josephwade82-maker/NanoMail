@@ -54,7 +54,7 @@ function optionalOrigin(value: string | undefined): string {
   if (url.protocol !== 'https:' && !isLocalhost(url.hostname)) {
     throw new Error('ORIGIN must use HTTPS unless it points to localhost');
   }
-  return raw;
+  return url.origin;
 }
 
 function optionalHostname(name: string) {

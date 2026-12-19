@@ -59,6 +59,7 @@ test('ORIGIN requires a valid URL and HTTPS except for localhost', () => {
     parse('ORIGIN', '  https://webmail.nano-cloud.cc  '),
     'https://webmail.nano-cloud.cc'
   );
+  assert.equal(parse('ORIGIN', 'HTTPS://Webmail.Example.COM'), 'https://webmail.example.com');
   for (const value of [
     'http://localhost',
     'http://localhost:3000',

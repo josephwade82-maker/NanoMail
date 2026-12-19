@@ -195,6 +195,8 @@ test('active sessions are rejected when the owner map is missing', async () => {
 test('session cookie options set Secure only for an HTTPS ORIGIN', () => {
   env.ORIGIN = 'https://webmail.example.com';
   assert.equal(sessionModule.sessionCookieOptions().secure, true);
+  env.ORIGIN = 'HTTPS://Webmail.Example.COM';
+  assert.equal(sessionModule.sessionCookieOptions().secure, true);
   env.ORIGIN = 'http://localhost:3000';
   assert.equal(sessionModule.sessionCookieOptions().secure, false);
 });

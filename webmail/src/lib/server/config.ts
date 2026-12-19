@@ -28,7 +28,12 @@ export function forgejoClientSecret(): string {
 }
 
 export function origin(): string {
-  return trimSlash((env.ORIGIN || 'http://localhost:3000').trim());
+  const raw = (env.ORIGIN || 'http://localhost:3000').trim();
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return trimSlash(raw);
+  }
 }
 
 export function sessionSecret(): string {

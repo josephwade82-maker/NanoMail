@@ -12,12 +12,15 @@
 </svelte:head>
 
 <header class="topbar">
-  <h1>
-    Junk
+  <div class="topbar-title">
+    <h1>Junk</h1>
     <span class="count">
-      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}{unread ? ` · ${unread} unread` : ''}
+      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}
     </span>
-  </h1>
+    {#if unread}
+      <span class="count count-unread">{unread} unread</span>
+    {/if}
+  </div>
   <a class="btn btn-primary" href="/compose">New message</a>
 </header>
 
@@ -25,13 +28,13 @@
   {#if form?.error}
     <p class="alert alert-error" style="margin-bottom: 14px">{form.error}</p>
   {/if}
-  <p class="muted" style="margin: 0 0 14px; font-size: 13.5px">
-    RSPAMD flagged these messages as spam. OpenSMTPD delivered them here instead of the inbox.
+  <p class="muted list-intro">
+    Messages that look like spam are kept here. Open one and choose Not spam to move it back to your inbox.
   </p>
   <MailList
     messages={data.messages}
     folder="junk"
     emptyTitle="No junk mail"
-    emptyText="Messages flagged as spam by RSPAMD land here."
+    emptyText="Messages marked as spam will appear here."
   />
 </div>

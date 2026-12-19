@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     avatarHue,
+    avatarStyle,
     formatBytes,
     formatDate,
     initials,
@@ -39,7 +40,7 @@
     {
       value: 'whitelist',
       label: 'Whitelist',
-      hint: 'Future mail gets a lower score, but spam checks still run.'
+      hint: 'Future mail is less likely to be marked as spam.'
     }
   ] as const;
 
@@ -110,7 +111,7 @@
         {/if}
       </div>
     </details>
-    <a class="btn" href={replyHref}>Reply</a>
+    <a class="btn btn-primary" href={replyHref}>Reply</a>
     {#if folder === 'inbox'}
       <form method="POST" action={`?/reportSpam&folder=${folder}`}>
         <input type="hidden" name="folder" value={folder} />
@@ -141,16 +142,13 @@
     <p class="alert alert-error" style="margin-bottom: 14px">{form.error}</p>
   {/if}
   {#if folder === 'junk'}
-    <p class="alert alert-warn" style="margin-bottom: 14px">RSPAMD flagged this message as spam. It was delivered to Junk. If this message is not spam, select Not spam to train RSPAMD and move it to Inbox.</p>
+    <p class="alert alert-warn" style="margin-bottom: 14px">This message was marked as spam and moved to Junk. If it is safe, choose Not spam to move it back to Inbox.</p>
   {/if}
   <article class="message">
     <div class="message-head">
       <h1 class="message-title">{message.subject}</h1>
       <div class="message-meta">
-        <span
-          class="avatar"
-          style:background={`linear-gradient(135deg, hsl(${hue} 55% 45%), hsl(${(hue + 45) % 360} 55% 38%))`}
-        >
+        <span class="avatar" style={avatarStyle(hue)}>
           {initials(fromName)}
         </span>
         <div class="who">

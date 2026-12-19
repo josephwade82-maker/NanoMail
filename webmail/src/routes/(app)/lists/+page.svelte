@@ -7,7 +7,7 @@
     {
       key: 'blacklist',
       title: 'Blacklist',
-      text: 'Mail from these addresses gets +8 points and goes to Junk.'
+      text: 'Mail from these addresses goes straight to Junk.'
     },
     {
       key: 'greylist',
@@ -17,7 +17,7 @@
     {
       key: 'whitelist',
       title: 'Whitelist',
-      text: 'Mail from these addresses gets -8 points. Spam checks still run, so strong spam signals still apply.'
+      text: 'Mail from these addresses is less likely to be marked as spam. Other spam checks still run.'
     }
   ] as const;
 

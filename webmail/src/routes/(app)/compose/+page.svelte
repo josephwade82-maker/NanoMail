@@ -77,7 +77,7 @@
 
     <div class="form-actions">
       <button class="btn btn-primary" type="submit">Send message</button>
-      <span class="muted" style="font-size: 13px">Sent through OpenSMTPD as {data.user?.address ?? ''}</span>
+      <span class="muted" style="font-size: 13px">Sending as {data.user?.address ?? ''}</span>
     </div>
   </form>
 </div>

@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { MailFolder, MailSummary } from '#lib/types';
-  import { avatarHue, initials, senderName, shortDate } from '#lib/format';
+  import { avatarHue, avatarStyle, initials, senderName, shortDate } from '#lib/format';
 
   interface Props {
     messages: MailSummary[];
@@ -14,8 +14,14 @@
 
 {#if messages.length === 0}
   <div class="empty">
+    <span class="empty-icon" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+        <rect x="3" y="5" width="18" height="14" rx="3" stroke="currentColor" stroke-width="1.8" />
+        <path d="M4 7.5l8 5.5 8-5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </span>
     <strong>{emptyTitle}</strong>
-    {emptyText}
+    <p>{emptyText}</p>
   </div>
 {:else}
   <div class="list">
@@ -25,11 +31,9 @@
         <a
           class="row-link"
           href={`/mail/${encodeURIComponent(m.id)}?folder=${folder}`}
+          aria-label={`${m.unread ? 'Unread message' : 'Message'} from ${senderName(m.from)}: ${m.subject}`}
         >
-          <span
-            class="avatar"
-            style:background={`linear-gradient(135deg, hsl(${hue} 55% 45%), hsl(${(hue + 45) % 360} 55% 38%))`}
-          >
+          <span class="avatar" style={avatarStyle(hue)}>
             {initials(senderName(m.from))}
           </span>
           <span class="row-mid">

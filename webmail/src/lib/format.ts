@@ -58,3 +58,7 @@ export function avatarHue(seed: string): number {
   for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
   return hash % 360;
 }
+
+export function avatarStyle(hue: number): string {
+  return `background: hsl(${hue} 55% 90%); color: hsl(${hue} 42% 28%);`;
+}

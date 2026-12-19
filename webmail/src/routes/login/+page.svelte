@@ -5,7 +5,7 @@
 
   const errorText = $derived(
     data.error === 'not_configured'
-      ? 'Forgejo OAuth is not configured on the server yet.'
+      ? 'Sign-in is not set up yet. Ask your mail administrator to finish the configuration.'
       : data.error === 'denied'
         ? 'Access was denied on Forgejo.'
         : data.error === 'state'
@@ -23,37 +23,51 @@
 </svelte:head>
 
 <main class="login-page">
-  <section class="login-card">
-    <div class="brand-mark" aria-hidden="true">
-      <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
-        <rect x="3" y="5" width="18" height="14" rx="3" stroke="currentColor" stroke-width="2" />
-        <path d="M4 7.5l8 5.5 8-5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-    </div>
-    <h1>NanoMail</h1>
-    <p class="subtitle">Webmail for @{data.domain}</p>
-
-    {#if errorText}
-      <p class="alert alert-error">{errorText}</p>
-    {/if}
-
-    {#if data.oauthReady}
-      <a class="btn btn-primary btn-block" href="/auth/login">Sign in with Forgejo</a>
-    {:else}
-      <div class="alert alert-warn">
-        Set <code>FORGEJO_URL</code>, <code>FORGEJO_CLIENT_ID</code>, <code>FORGEJO_CLIENT_SECRET</code>
-        and <code>SESSION_SECRET</code> to enable Forgejo sign-in.
+  <div class="login-shell">
+    <section class="login-hero">
+      <a class="login-brand" href="/login">
+        <span class="badge" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="5" width="18" height="14" rx="3" stroke="currentColor" stroke-width="2" />
+            <path d="M4 7.5l8 5.5 8-5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+        NanoMail
+      </a>
+      <div class="login-copy">
+        <h1>Your mail,<br />calm and clear.</h1>
+        <p>Read, write, and keep spam out of your inbox on @{data.domain}.</p>
       </div>
-      <button class="btn btn-primary btn-block" type="button" disabled>Sign in with Forgejo</button>
-    {/if}
+      <p class="login-hero-footer">Private webmail for your own mail server.</p>
+    </section>
 
-    <p class="hint">
-      {#if data.forgejo}
-        You will be sent to {data.forgejo} to approve access with your Forgejo account.
-      {:else}
-        Sign-in uses OAuth2 with your Forgejo account.
+    <section class="login-card">
+      <div class="login-card-head">
+        <h2>Welcome back</h2>
+        <p class="subtitle">Webmail for @{data.domain}</p>
+      </div>
+
+      {#if errorText}
+        <p class="alert alert-error">{errorText}</p>
       {/if}
-    </p>
-  </section>
-  <footer class="login-footer">OpenSMTPD · RSPAMD · Svelte · Alpine Linux</footer>
+
+      {#if data.oauthReady}
+        <a class="btn btn-primary btn-block btn-large" href="/auth/login">Sign in with Forgejo</a>
+      {:else}
+        <div class="alert alert-warn">
+          Sign-in is not available yet. Ask your mail administrator to finish setting up Forgejo sign-in.
+        </div>
+        <button class="btn btn-primary btn-block btn-large" type="button" disabled>Sign in with Forgejo</button>
+      {/if}
+
+      <p class="hint">
+        {#if data.forgejo}
+          You will be sent to {data.forgejo} to approve access with your Forgejo account.
+        {:else}
+          Sign-in uses OAuth2 with your Forgejo account.
+        {/if}
+      </p>
+      <p class="login-note">Your conversations stay on your own mail server.</p>
+    </section>
+  </div>
 </main>

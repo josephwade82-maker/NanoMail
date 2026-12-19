@@ -10,10 +10,12 @@
 </svelte:head>
 
 <header class="topbar">
-  <h1>
-    Sent
-    <span class="count">{data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}</span>
-  </h1>
+  <div class="topbar-title">
+    <h1>Sent</h1>
+    <span class="count">
+      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}
+    </span>
+  </div>
   <a class="btn btn-primary" href="/compose">New message</a>
 </header>
 
@@ -21,7 +23,7 @@
   <MailList
     messages={data.messages}
     folder="sent"
-    emptyTitle="No sent messages"
-    emptyText="Messages you send from this webmail are saved here."
+    emptyTitle="Nothing sent yet"
+    emptyText="Messages you send from this webmail will be saved here."
   />
 </div>

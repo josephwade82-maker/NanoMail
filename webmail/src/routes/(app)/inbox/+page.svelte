@@ -12,12 +12,15 @@
 </svelte:head>
 
 <header class="topbar">
-  <h1>
-    Inbox
+  <div class="topbar-title">
+    <h1>Inbox</h1>
     <span class="count">
-      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}{unread ? ` · ${unread} unread` : ''}
+      {data.messages.length} {data.messages.length === 1 ? 'message' : 'messages'}
     </span>
-  </h1>
+    {#if unread}
+      <span class="count count-unread">{unread} unread</span>
+    {/if}
+  </div>
   <a class="btn btn-primary" href="/compose">New message</a>
 </header>
 
@@ -25,7 +28,7 @@
   <MailList
     messages={data.messages}
     folder="inbox"
-    emptyTitle="Your inbox is empty"
-    emptyText="New mail delivered by OpenSMTPD appears here."
+    emptyTitle="Your inbox is quiet"
+    emptyText="New messages will appear here when they arrive."
   />
 </div>

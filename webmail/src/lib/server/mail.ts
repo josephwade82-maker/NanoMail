@@ -683,6 +683,10 @@ function isMissingFileError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
 }
 
+function isFileExistsError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === 'EEXIST';
+}
+
 const TRANSIENT_FILE_ERROR_CODES = new Set([
   'EAGAIN',
   'EBUSY',
@@ -1926,18 +1930,28 @@ async function moveMessage(
     await fs.mkdir(destSubDir, { recursive: true });
     const flags = flagsOf(file.name);
     const suffix = file.inNew ? '' : `:2,${flags}`;
-    let name = file.inNew ? file.name : `${file.base}${suffix}`;
-    let target = path.join(destSubDir, name);
-    try {
-      await fs.access(target);
-      // Do not overwrite an existing message in the target folder.
-      name = `${Date.now()}.${process.pid}.${randomBytes(4).toString('hex')}.${HOSTNAME}${suffix}`;
-      target = path.join(destSubDir, name);
-    } catch {
-      // Target name is free.
+    const originalName = file.inNew ? file.name : `${file.base}${suffix}`;
+    for (let attempt = 0; ; attempt += 1) {
+      const name =
+        attempt === 0
+          ? originalName
+          : `${Date.now()}.${process.pid}.${randomBytes(4).toString('hex')}.${HOSTNAME}${suffix}`;
+      const target = path.join(destSubDir, name);
+      try {
+        // Link first so a target that appears during the move is never replaced.
+        await fs.link(file.filePath, target);
+      } catch (err) {
+        if (attempt < 5 && isFileExistsError(err)) continue;
+        throw err;
+      }
+      try {
+        await fs.unlink(file.filePath);
+      } catch (err) {
+        await fs.unlink(target).catch(() => {});
+        throw err;
+      }
+      return 'moved';
     }
-    await fs.rename(file.filePath, target);
-    return 'moved';
   } catch (err) {
     console.error(`[mail] move from ${from} to ${to} failed:`, err);
     return 'error';

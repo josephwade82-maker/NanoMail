@@ -2771,6 +2771,54 @@ test('multipart boundaries match exactly and flush an unterminated final part', 
   assert.equal(attachment.data.toString('utf8'), 'tail-data');
 });
 
+test('moving a message does not overwrite a target that appears during the move', async () => {
+  setLimits({ messageSize: '64K' });
+  const junkCur = path.join(root, LOCAL, '.Junk', 'cur');
+  const inboxCur = path.join(root, LOCAL, 'cur');
+  await fs.mkdir(junkCur, { recursive: true });
+  const stamp = new Date(Date.UTC(2026, 9, 3, 12, 0, 0));
+  const raw = simpleMessage({
+    subject: 'Moving flagged message',
+    body: 'Message that moves to Inbox',
+    date: stamp.toUTCString()
+  });
+  const racingRaw = simpleMessage({
+    subject: 'Racing target message',
+    body: 'Existing target must stay intact',
+    date: stamp.toUTCString()
+  });
+  const sourcePath = path.join(junkCur, 'move-race:2,F');
+  const targetPath = path.join(inboxCur, 'move-race:2,F');
+  await fs.writeFile(sourcePath, raw, 'utf8');
+  await fs.utimes(sourcePath, stamp, stamp);
+
+  const linkedTargets = [];
+  const originalLink = fs.link;
+  fs.link = async (source, target) => {
+    if (!linkedTargets.length && String(source) === sourcePath && String(target) === targetPath) {
+      await fs.writeFile(targetPath, racingRaw, 'utf8');
+      await fs.utimes(targetPath, stamp, stamp);
+    }
+    linkedTargets.push(String(target));
+    return originalLink.call(fs, source, target);
+  };
+  let result;
+  try {
+    result = await mail.moveMessageToInbox(LOCAL, 'move-race');
+  } finally {
+    fs.link = originalLink;
+  }
+
+  assert.equal(result, 'moved');
+  assert.equal(linkedTargets.length, 2);
+  assert.equal(linkedTargets[0], targetPath);
+  assert.notEqual(linkedTargets[1], targetPath);
+  assert.ok(linkedTargets[1].endsWith(':2,F'));
+  assert.equal(await fs.readFile(targetPath, 'utf8'), racingRaw);
+  assert.equal(await fs.readFile(linkedTargets[1], 'utf8'), raw);
+  await assert.rejects(fs.access(sourcePath), { code: 'ENOENT' });
+});
+
 test('marking a message read does not overwrite an existing file in cur', async () => {
   setLimits({ messageSize: '64K' });
   const curDir = path.join(root, LOCAL, 'cur');

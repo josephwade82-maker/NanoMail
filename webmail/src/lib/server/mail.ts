@@ -29,7 +29,11 @@ const EMPTY_BUFFER = Buffer.alloc(0);
 const LIST_LIMIT = 300;
 const LIST_CACHE_TTL_MS = 5_000;
 const LIST_CACHE_MAX_ENTRIES = 64;
+const SUMMARY_CACHE_MAX_ENTRIES = 4096;
 const HEADER_CHUNK_SIZE = 256;
+const MULTIPART_CHUNK_SIZE = 8 * 1024;
+const TRANSIENT_READ_ATTEMPTS = 3;
+const TRANSIENT_READ_RETRY_MS = 10;
 const MEDIA_TYPE_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
 
 type FileHandle = Awaited<ReturnType<typeof fs.open>>;
@@ -616,6 +620,41 @@ function isMissingFileError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
 }
 
+const TRANSIENT_FILE_ERROR_CODES = new Set([
+  'EAGAIN',
+  'EBUSY',
+  'EINTR',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'ENOBUFS',
+  'ENOMEM',
+  'ESTALE',
+  'ETIMEDOUT'
+]);
+
+function isTransientFileError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === 'string' && TRANSIENT_FILE_ERROR_CODES.has(code);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function retryTransientRead<T>(fn: () => Promise<T>): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      attempt += 1;
+      if (!isTransientFileError(err) || attempt >= TRANSIENT_READ_ATTEMPTS) throw err;
+      await sleep(TRANSIENT_READ_RETRY_MS * attempt);
+    }
+  }
+}
+
 async function listFileNames(dir: string): Promise<string[]> {
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -624,31 +663,6 @@ async function listFileNames(dir: string): Promise<string[]> {
     if (isMissingFileError(err)) return [];
     throw err;
   }
-}
-
-interface ListedFile {
-  name: string;
-  filePath: string;
-  mtimeMs: number;
-  ctimeMs: number;
-  size: number;
-}
-
-async function listFilesWithMtime(dir: string): Promise<ListedFile[]> {
-  const names = await listFileNames(dir);
-  const files = await Promise.all(
-    names.map(async (name) => {
-      const filePath = path.join(dir, name);
-      try {
-        const stat = await fs.stat(filePath);
-        return { name, filePath, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size };
-      } catch (err) {
-        if (isMissingFileError(err)) return null;
-        throw err;
-      }
-    })
-  );
-  return files.filter((file): file is ListedFile => file !== null);
 }
 
 interface LocatedFile {
@@ -728,35 +742,191 @@ async function readHeaderBlock(handle: FileHandle, size: number): Promise<Buffer
   return header;
 }
 
-function isMultipartHeader(header: Buffer): boolean {
+function multipartBoundary(header: Buffer): string | null {
   const { headers } = splitHeaders(header.toString('latin1'));
   const contentType = getHeader(headers, 'content-type') || 'text/plain; charset=utf-8';
   const rawType = contentType.split(';')[0].trim().toLowerCase();
   const type = rawType ? safeContentType(rawType) : 'text/plain';
-  return type.startsWith('multipart/') && Boolean(parseParams(contentType).get('boundary'));
+  if (!type.startsWith('multipart/')) return null;
+  return parseParams(contentType).get('boundary') || null;
+}
+
+function headerBodyOffset(header: Buffer): number | null {
+  const crlf = header.indexOf('\r\n\r\n');
+  const lf = header.indexOf('\n\n');
+  if (crlf !== -1 && (lf === -1 || crlf < lf)) return crlf + 4;
+  if (lf !== -1) return lf + 2;
+  return null;
+}
+
+type ScanStatus = 'continue' | 'exceeded' | 'done';
+
+interface ScanContext {
+  delimiter: string;
+  depth: number;
+  readingHeaders: boolean;
+  headerLines: string[];
+}
+
+class MultipartPartScanner {
+  private contexts: ScanContext[];
+  private pending: string[] = [];
+  private parts = 0;
+  private readonly maxParts: number;
+
+  constructor(boundary: string, maxParts: number) {
+    this.maxParts = maxParts;
+    this.contexts = [
+      {
+        delimiter: '--' + boundary,
+        depth: 0,
+        readingHeaders: false,
+        headerLines: []
+      }
+    ];
+  }
+
+  feed(chunk: Buffer): ScanStatus {
+    const text = chunk.toString('latin1');
+    let start = 0;
+    while (start < text.length) {
+      const newline = text.indexOf('\n', start);
+      if (newline === -1) {
+        this.pending.push(text.slice(start));
+        return 'continue';
+      }
+      this.pending.push(text.slice(start, newline));
+      let line = this.pending.length === 1 ? this.pending[0] ?? '' : this.pending.join('');
+      this.pending.length = 0;
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      const status = this.handleLine(line);
+      if (status !== 'continue') return status;
+      start = newline + 1;
+    }
+    return 'continue';
+  }
+
+  end(): ScanStatus {
+    if (this.pending.length === 0) return 'continue';
+    let line = this.pending.length === 1 ? this.pending[0] ?? '' : this.pending.join('');
+    this.pending.length = 0;
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    return this.handleLine(line);
+  }
+
+  private handleLine(line: string): ScanStatus {
+    let matchedIndex = -1;
+    let kind: BoundaryKind = null;
+    for (let i = 0; i < this.contexts.length; i += 1) {
+      const context = this.contexts[i];
+      if (!context) continue;
+      const candidate = boundaryKindAt(line, context.delimiter);
+      if (candidate) {
+        matchedIndex = i;
+        kind = candidate;
+        break;
+      }
+    }
+
+    if (matchedIndex !== -1 && kind) {
+      if (matchedIndex < this.contexts.length - 1) this.contexts.length = matchedIndex + 1;
+      const context = this.contexts[matchedIndex];
+      if (!context) return 'continue';
+      if (context.readingHeaders) {
+        context.readingHeaders = false;
+        context.headerLines.length = 0;
+      }
+      if (kind === 'part') {
+        this.parts += 1;
+        if (this.parts > this.maxParts) return 'exceeded';
+        context.readingHeaders = true;
+        context.headerLines.length = 0;
+        return 'continue';
+      }
+      this.contexts.pop();
+      return this.contexts.length === 0 ? 'done' : 'continue';
+    }
+
+    const context = this.contexts[this.contexts.length - 1];
+    if (!context || !context.readingHeaders) return 'continue';
+    if (line === '') {
+      this.finishPartHeaders(context);
+      return 'continue';
+    }
+    context.headerLines.push(line);
+    return 'continue';
+  }
+
+  private finishPartHeaders(context: ScanContext): void {
+    const headers = splitHeaders(context.headerLines.join('\n')).headers;
+    context.readingHeaders = false;
+    context.headerLines.length = 0;
+    const partDepth = context.depth + 1;
+    if (partDepth >= 8) return;
+    const contentType = getHeader(headers, 'content-type') || 'text/plain; charset=utf-8';
+    const rawType = contentType.split(';')[0].trim().toLowerCase();
+    const type = rawType ? safeContentType(rawType) : 'text/plain';
+    if (!type.startsWith('multipart/')) return;
+    const boundary = parseParams(contentType).get('boundary');
+    if (!boundary) return;
+    this.contexts.push({
+      delimiter: '--' + boundary,
+      depth: partDepth,
+      readingHeaders: false,
+      headerLines: []
+    });
+  }
+}
+
+async function validateMultipartBody(
+  handle: FileHandle,
+  boundary: string,
+  initial: Buffer,
+  nextOffset: number,
+  size: number
+): Promise<boolean> {
+  const scanner = new MultipartPartScanner(boundary, maxMimeParts());
+  let status = scanner.feed(initial);
+  if (status === 'exceeded') return false;
+  if (status === 'done') return true;
+
+  let position = nextOffset;
+  const buffer = Buffer.allocUnsafe(MULTIPART_CHUNK_SIZE);
+  while (position < size) {
+    const length = Math.min(buffer.length, size - position);
+    const { bytesRead } = await handle.read(buffer, 0, length, position);
+    if (bytesRead === 0) break;
+    position += bytesRead;
+    status = scanner.feed(buffer.subarray(0, bytesRead));
+    if (status === 'exceeded') return false;
+    if (status === 'done') return true;
+  }
+  return scanner.end() !== 'exceeded';
 }
 
 // Single-part messages can be checked from their headers without reading the
-// body. Multipart messages need their full structure checked for part limits.
+// body. Multipart messages scan boundary lines in chunks and stop when the part
+// limit is exceeded, without loading the whole message into memory.
 async function validateMessageCopy(filePath: string): Promise<boolean> {
   const limit = maxMessageBytes();
   const handle = await fs.open(filePath, 'r');
-  let multipart = false;
   try {
     const stat = await handle.stat();
     if (stat.size > limit) return false;
     const header = await readHeaderBlock(handle, stat.size);
-    multipart = isMultipartHeader(header);
+    const boundary = multipartBoundary(header);
+    if (!boundary) return true;
+    const bodyStart = headerBodyOffset(header);
+    if (bodyStart === null) return true;
+    return await validateMultipartBody(
+      handle,
+      boundary,
+      header.subarray(bodyStart),
+      header.length,
+      stat.size
+    );
   } finally {
     await handle.close();
-  }
-  if (!multipart) return true;
-  try {
-    const { raw } = await readMessageFile(filePath);
-    parseMail(raw, 'summary');
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -795,32 +965,214 @@ interface MailboxIndex {
 
 const mailboxIndexCache = new Map<string, MailboxIndex>();
 
+interface SummaryCacheEntry {
+  sourceName: string;
+  sourceInNew: boolean;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  summary: MailSummary;
+}
+
+const summaryCache = new Map<string, SummaryCacheEntry>();
+
+function summaryCacheKey(
+  dir: string,
+  base: string,
+  signature: string,
+  validationKey: string
+): string {
+  return [dir, base, validationKey, signature].join('\0');
+}
+
+function touchSummaryCache(key: string): SummaryCacheEntry | undefined {
+  const entry = summaryCache.get(key);
+  if (!entry) return undefined;
+  summaryCache.delete(key);
+  summaryCache.set(key, entry);
+  return entry;
+}
+
+function storeSummaryCache(key: string, entry: SummaryCacheEntry): void {
+  if (summaryCache.has(key)) {
+    summaryCache.delete(key);
+  } else if (summaryCache.size >= SUMMARY_CACHE_MAX_ENTRIES) {
+    const oldest = summaryCache.keys().next().value;
+    if (oldest !== undefined) summaryCache.delete(oldest);
+  }
+  summaryCache.set(key, entry);
+}
+
+async function readCachedSummary(
+  key: string,
+  candidate: IndexedMessageGroup
+): Promise<MailSummary | null> {
+  const entry = touchSummaryCache(key);
+  if (!entry) return null;
+  const source = candidate.copies.find(
+    (copy) => copy.name === entry.sourceName && copy.inNew === entry.sourceInNew
+  );
+  if (!source || entry.summary.unread !== isUnreadCopy(source)) {
+    summaryCache.delete(key);
+    return null;
+  }
+  try {
+    const stat = await retryTransientRead(() => fs.lstat(source.filePath));
+    if (
+      !stat.isFile() ||
+      stat.dev !== entry.dev ||
+      stat.ino !== entry.ino ||
+      stat.size !== entry.size ||
+      stat.mtimeMs !== entry.mtimeMs ||
+      stat.ctimeMs !== entry.ctimeMs
+    ) {
+      summaryCache.delete(key);
+      return null;
+    }
+    return { ...entry.summary };
+  } catch {
+    summaryCache.delete(key);
+    return null;
+  }
+}
+
 export function parsePageParam(value: string | null): number {
   if (!value || !/^[1-9]\d*$/.test(value)) return 1;
   const page = Number(value);
   return Number.isSafeInteger(page) ? page : 1;
 }
 
+interface PageSnapshot {
+  newestMtime: number;
+  base: string;
+}
+
+function compareGroupOrder(a: PageSnapshot, b: PageSnapshot): number {
+  return b.newestMtime - a.newestMtime || b.base.localeCompare(a.base);
+}
+
+function encodeSnapshot(group: PageSnapshot): string {
+  return Buffer.from(JSON.stringify([group.newestMtime, group.base]), 'utf8').toString(
+    'base64url'
+  );
+}
+
+function parseSnapshot(value: string | null): PageSnapshot | null {
+  if (!value || value.length > 1024) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'number' &&
+      Number.isFinite(parsed[0]) &&
+      typeof parsed[1] === 'string' &&
+      parsed[1].length > 0 &&
+      parsed[1].length <= 512
+    ) {
+      return { newestMtime: parsed[0], base: parsed[1] };
+    }
+  } catch {
+    // Ignore a malformed snapshot and use the live mailbox order.
+  }
+  return null;
+}
+
 function isUnreadCopy(file: MessageCopy): boolean {
   return file.inNew || !flagsOf(file.name).includes('S');
 }
 
-async function directoryFingerprint(dir: string): Promise<string> {
-  try {
-    const stat = await fs.stat(dir, { bigint: true });
-    return `${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
-  } catch (err) {
-    if (isMissingFileError(err)) return 'missing';
-    throw err;
-  }
+interface MailboxListing {
+  newNames: string[];
+  curNames: string[];
+  fingerprint: string;
 }
 
-async function mailboxFingerprint(dir: string): Promise<string> {
-  const [newDir, curDir] = await Promise.all([
-    directoryFingerprint(path.join(dir, 'new')),
-    directoryFingerprint(path.join(dir, 'cur'))
+function copyKey(inNew: boolean, name: string): string {
+  return `${inNew ? 'new' : 'cur'}:${name}`;
+}
+
+function mailboxFingerprint(newNames: string[], curNames: string[]): string {
+  return `new:${JSON.stringify([...newNames].sort())}|cur:${JSON.stringify([...curNames].sort())}`;
+}
+
+async function readMailboxListing(dir: string): Promise<MailboxListing> {
+  const [newNames, curNames] = await Promise.all([
+    retryTransientRead(() => listFileNames(path.join(dir, 'new'))),
+    retryTransientRead(() => listFileNames(path.join(dir, 'cur')))
   ]);
-  return `${newDir}|${curDir}`;
+  return {
+    newNames,
+    curNames,
+    fingerprint: mailboxFingerprint(newNames, curNames)
+  };
+}
+
+function previousCopies(previous: MailboxIndex | undefined): Map<string, MessageCopy> {
+  const copies = new Map<string, MessageCopy>();
+  if (!previous) return copies;
+  for (const group of previous.groups) {
+    for (const copy of group.copies) {
+      copies.set(copyKey(copy.inNew, copy.name), copy);
+    }
+  }
+  return copies;
+}
+
+async function collectMailboxFiles(
+  dir: string,
+  listing: MailboxListing,
+  previous: MailboxIndex | undefined
+): Promise<MessageCopy[]> {
+  const reused = previousCopies(previous);
+  const copies = new Map<string, MessageCopy>();
+  const sources = [
+    { names: listing.newNames, inNew: true, sub: 'new' },
+    { names: listing.curNames, inNew: false, sub: 'cur' }
+  ];
+  const pendingStats: { name: string; inNew: boolean; sub: string }[] = [];
+
+  for (const source of sources) {
+    for (const name of source.names) {
+      const key = copyKey(source.inNew, name);
+      const existing = reused.get(key);
+      if (existing) {
+        copies.set(key, existing);
+      } else {
+        pendingStats.push({ name, inNew: source.inNew, sub: source.sub });
+      }
+    }
+  }
+
+  await Promise.all(
+    pendingStats.map(async ({ name, inNew, sub }) => {
+      const filePath = path.join(dir, sub, name);
+      try {
+        const stat = await retryTransientRead(() => fs.stat(filePath));
+        copies.set(copyKey(inNew, name), {
+          name,
+          inNew,
+          filePath,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          size: stat.size
+        });
+      } catch (err) {
+        if (!isMissingFileError(err)) throw err;
+      }
+    })
+  );
+
+  const files: MessageCopy[] = [];
+  for (const source of sources) {
+    for (const name of source.names) {
+      const copy = copies.get(copyKey(source.inNew, name));
+      if (copy) files.push(copy);
+    }
+  }
+  return files;
 }
 
 function groupSignature(group: MessageGroup): string {
@@ -847,20 +1199,29 @@ async function validateMailboxGroups(
       if (!group) return;
       const eligible = group.copies.filter((copy) => copy.size <= maxBytes);
       let unread: boolean | null = null;
+      let transientFailure = false;
       for (const copy of eligible) {
         try {
-          const valid = await withMailReadSlot(() => validateMessageCopy(copy.filePath));
+          const valid = await retryTransientRead(() =>
+            withMailReadSlot(() => validateMessageCopy(copy.filePath))
+          );
           if (valid) {
             unread = isUnreadCopy(copy);
             break;
           }
-        } catch {
+        } catch (err) {
+          if (isTransientFileError(err)) transientFailure = true;
           // Try another copy with the same base name.
         }
       }
       if (unread === null) {
-        invalid.set(group.base, group.signature);
-        unreadOverrides.delete(group.base);
+        if (transientFailure) {
+          invalid.delete(group.base);
+          unreadOverrides.delete(group.base);
+        } else {
+          invalid.set(group.base, group.signature);
+          unreadOverrides.delete(group.base);
+        }
       } else {
         invalid.delete(group.base);
         unreadOverrides.set(group.base, { signature: group.signature, unread });
@@ -872,32 +1233,11 @@ async function validateMailboxGroups(
 
 async function readMailboxIndex(
   dir: string,
-  fingerprint: string,
+  listing: MailboxListing,
   validationKey: string,
   previous: MailboxIndex | undefined
 ): Promise<MailboxIndex> {
-  const files: MessageCopy[] = [];
-  for (const file of await listFilesWithMtime(path.join(dir, 'new'))) {
-    files.push({
-      name: file.name,
-      inNew: true,
-      filePath: file.filePath,
-      mtimeMs: file.mtimeMs,
-      ctimeMs: file.ctimeMs,
-      size: file.size
-    });
-  }
-  for (const file of await listFilesWithMtime(path.join(dir, 'cur'))) {
-    files.push({
-      name: file.name,
-      inNew: false,
-      filePath: file.filePath,
-      mtimeMs: file.mtimeMs,
-      ctimeMs: file.ctimeMs,
-      size: file.size
-    });
-  }
-
+  const files = await collectMailboxFiles(dir, listing, previous);
   const groups = new Map<string, MessageGroup>();
   for (const file of files) {
     const base = baseName(file.name);
@@ -911,7 +1251,7 @@ async function readMailboxIndex(
   }
   const sortedGroups: IndexedMessageGroup[] = [...groups.values()]
     .map((group) => ({ ...group, signature: groupSignature(group) }))
-    .sort((a, b) => b.newestMtime - a.newestMtime || b.base.localeCompare(a.base));
+    .sort(compareGroupOrder);
   const invalid = new Map<string, string>();
   const unreadOverrides = new Map<string, GroupUnreadOverride>();
   if (previous && previous.validationKey === validationKey) {
@@ -931,7 +1271,7 @@ async function readMailboxIndex(
   });
   await validateMailboxGroups(pending, invalid, unreadOverrides, maxMessageBytes());
   return {
-    fingerprint,
+    fingerprint: listing.fingerprint,
     validationKey,
     expiresAt: Date.now() + LIST_CACHE_TTL_MS,
     groups: sortedGroups,
@@ -941,10 +1281,6 @@ async function readMailboxIndex(
 }
 
 function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
-  const now = Date.now();
-  for (const [key, cached] of mailboxIndexCache) {
-    if (cached.expiresAt <= now) mailboxIndexCache.delete(key);
-  }
   mailboxIndexCache.delete(dir);
   while (mailboxIndexCache.size >= LIST_CACHE_MAX_ENTRIES) {
     const oldest = mailboxIndexCache.keys().next().value;
@@ -955,20 +1291,27 @@ function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
 }
 
 async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
-  const fingerprint = await mailboxFingerprint(dir);
+  const listing = await readMailboxListing(dir);
   const validationKey = `${maxMessageBytes()}:${maxMimeParts()}`;
   const now = Date.now();
   const cached = mailboxIndexCache.get(dir);
   if (
     cached &&
-    cached.expiresAt > now &&
-    cached.fingerprint === fingerprint &&
+    cached.fingerprint === listing.fingerprint &&
     cached.validationKey === validationKey
   ) {
-    return cached;
+    const unresolved = cached.groups.some((group) => {
+      if (cached.invalid.get(group.base) === group.signature) return false;
+      return cached.unreadOverrides.get(group.base)?.signature !== group.signature;
+    });
+    if (cached.expiresAt > now || !unresolved) {
+      cached.expiresAt = now + LIST_CACHE_TTL_MS;
+      mailboxIndexCache.delete(dir);
+      mailboxIndexCache.set(dir, cached);
+      return cached;
+    }
   }
-  if (cached) mailboxIndexCache.delete(dir);
-  const entry = await readMailboxIndex(dir, fingerprint, validationKey, cached);
+  const entry = await readMailboxIndex(dir, listing, validationKey, cached);
   storeMailboxIndex(dir, entry);
   return entry;
 }
@@ -976,16 +1319,29 @@ async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
 export async function listMailboxPage(
   local: string,
   folder: MailFolder,
-  requestedPage = 1
+  requestedPage = 1,
+  requestedSnapshot: string | null = null
 ): Promise<MailboxPage> {
   const dir = boxDir(local, folder);
   const index = await getMailboxIndex(dir);
   const maxBytes = maxMessageBytes();
-  const sortedGroups = index.groups.filter(
+  const groups = index.groups.filter(
     (group) =>
       group.copies.some((copy) => copy.size <= maxBytes) &&
       index.invalid.get(group.base) !== group.signature
   );
+  const requestedKey = parseSnapshot(requestedSnapshot);
+  const snapshotKey =
+    requestedKey ??
+    (groups[0] ? { newestMtime: groups[0].newestMtime, base: groups[0].base } : null);
+  const snapshot = requestedKey
+    ? requestedSnapshot
+    : snapshotKey
+      ? encodeSnapshot(snapshotKey)
+      : null;
+  const sortedGroups = snapshotKey
+    ? groups.filter((group) => compareGroupOrder(snapshotKey, group) <= 0)
+    : groups;
   const knownTotal = sortedGroups.length;
   const knownTotalPages = Math.max(1, Math.ceil(knownTotal / LIST_LIMIT));
   const page = Math.min(
@@ -1007,25 +1363,72 @@ export async function listMailboxPage(
         if (batchIndex >= batch.length) return;
         const candidate = batch[batchIndex];
         if (!candidate) return;
-        let summary: MailSummary | null = null;
-        for (const file of candidate.copies) {
-          try {
-            summary = await withMailReadSlot(async () => {
-              const { raw, stat } = await readMessageFile(file.filePath);
-              const parsed = parseMail(raw, 'summary');
-              const unread = isUnreadCopy(file);
-              return summarize(candidate.base, raw.length, parsed, unread, stat.mtimeMs);
-            });
-            break;
-          } catch {
-            // Try another copy with the same base name.
+        const cacheKey = summaryCacheKey(
+          dir,
+          candidate.base,
+          candidate.signature,
+          index.validationKey
+        );
+        let summary = await withMailReadSlot(() => readCachedSummary(cacheKey, candidate));
+        let transientFailure = false;
+        if (!summary) {
+          for (const file of candidate.copies) {
+            try {
+              const loaded = await retryTransientRead(() =>
+                withMailReadSlot(async () => {
+                  const { raw, stat } = await readMessageFile(file.filePath);
+                  const parsed = parseMail(raw, 'summary');
+                  const unread = isUnreadCopy(file);
+                  return {
+                    summary: summarize(candidate.base, raw.length, parsed, unread, stat.mtimeMs),
+                    stat
+                  };
+                })
+              );
+              summary = loaded.summary;
+              storeSummaryCache(cacheKey, {
+                sourceName: file.name,
+                sourceInNew: file.inNew,
+                dev: loaded.stat.dev,
+                ino: loaded.stat.ino,
+                size: loaded.stat.size,
+                mtimeMs: loaded.stat.mtimeMs,
+                ctimeMs: loaded.stat.ctimeMs,
+                summary: loaded.summary
+              });
+              break;
+            } catch (err) {
+              if (isTransientFileError(err)) transientFailure = true;
+              // Try another copy with the same base name.
+            }
           }
         }
         if (!summary) {
-          skippedBases.add(candidate.base);
-          index.invalid.set(candidate.base, candidate.signature);
-          index.unreadOverrides.delete(candidate.base);
-          continue;
+          if (transientFailure) {
+            const override = index.unreadOverrides.get(candidate.base);
+            const unread =
+              override?.signature === candidate.signature
+                ? override.unread
+                : candidate.copies.some(
+                    (copy) => copy.size <= maxBytes && isUnreadCopy(copy)
+                  );
+            const copy = candidate.copies.find((entry) => entry.size <= maxBytes);
+            summary = {
+              id: candidate.base,
+              from: '(unknown sender)',
+              to: '',
+              subject: '(message temporarily unavailable)',
+              date: new Date(candidate.newestMtime).toISOString(),
+              snippet: '',
+              unread,
+              size: copy?.size ?? 0
+            };
+          } else {
+            skippedBases.add(candidate.base);
+            index.invalid.set(candidate.base, candidate.signature);
+            index.unreadOverrides.delete(candidate.base);
+            continue;
+          }
         }
         messages.push(summary);
         index.invalid.delete(candidate.base);
@@ -1069,7 +1472,8 @@ export async function listMailboxPage(
     unread: totalUnread,
     page,
     pageSize: LIST_LIMIT,
-    totalPages
+    totalPages,
+    snapshot
   };
 }
 

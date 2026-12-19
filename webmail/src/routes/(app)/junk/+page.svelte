@@ -38,5 +38,6 @@
     pageSize={data.pageSize}
     total={data.total}
     totalPages={data.totalPages}
+    snapshot={data.snapshot}
   />
 </div>

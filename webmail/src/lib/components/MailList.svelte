@@ -11,6 +11,7 @@
     pageSize: number;
     total: number;
     totalPages: number;
+    snapshot: string | null;
   }
 
   let {
@@ -21,12 +22,16 @@
     page,
     pageSize,
     total,
-    totalPages
+    totalPages,
+    snapshot
   }: Props = $props();
 
   const basePath = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
-  const newerHref = $derived(page <= 2 ? basePath : `${basePath}?page=${page - 1}`);
-  const olderHref = $derived(`${basePath}?page=${page + 1}`);
+  const snapshotQuery = $derived(snapshot ? `&snapshot=${encodeURIComponent(snapshot)}` : '');
+  const newerHref = $derived(
+    page <= 2 ? basePath : `${basePath}?page=${page - 1}${snapshotQuery}`
+  );
+  const olderHref = $derived(`${basePath}?page=${page + 1}${snapshotQuery}`);
   const hasPager = $derived(page > 1 || totalPages > 1);
   const rangeStart = $derived((page - 1) * pageSize + 1);
   const rangeEnd = $derived(Math.min(total, (page - 1) * pageSize + messages.length));

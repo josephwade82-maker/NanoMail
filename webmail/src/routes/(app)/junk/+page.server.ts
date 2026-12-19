@@ -5,7 +5,12 @@ import type { Actions, PageServerLoad } from './$types';
 export const load: PageServerLoad = async ({ locals, url }) => {
   const user = locals.user;
   if (!user) redirect(303, '/login');
-  return await listMailboxPage(user.local, 'junk', parsePageParam(url.searchParams.get('page')));
+  return await listMailboxPage(
+    user.local,
+    'junk',
+    parsePageParam(url.searchParams.get('page')),
+    url.searchParams.get('snapshot')
+  );
 };
 
 export const actions: Actions = {

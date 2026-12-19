@@ -30,38 +30,60 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       # Shared images for the scan checks and the upgrade check.
-      - name: Pull published image
+      - name: Pull published images
         run: |
           set -euo pipefail
-          if ! docker pull "$IMAGE:latest"; then
-            echo "::error::Could not pull the published image $IMAGE:latest." >&2
-            exit 1
-          fi
-          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:latest" \
-            | awk -v prefix="$IMAGE@" 'index($0, prefix) == 1 { print; exit }')
-          if [ -z "$digest" ]; then
-            echo "::error::Could not read the digest of the published image $IMAGE:latest." >&2
-            exit 1
-          fi
-          docker tag "$IMAGE:latest" nanomail:published
+          digest=
+          for platform in amd64 arm64; do
+            if ! docker pull --platform "linux/$platform" "$IMAGE:latest"; then
+              echo "::error::Could not pull the published image $IMAGE:latest for linux/$platform." >&2
+              exit 1
+            fi
+            actual_arch=$(docker image inspect --format '{{.Architecture}}' "$IMAGE:latest")
+            if [ "$actual_arch" != "$platform" ]; then
+              echo "::error::Pulled image for linux/$platform has architecture $actual_arch." >&2
+              exit 1
+            fi
+            if [ "$platform" = amd64 ]; then
+              digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:latest" \
+                | awk -v prefix="$IMAGE@" 'index($0, prefix) == 1 { print; exit }')
+              if [ -z "$digest" ]; then
+                echo "::error::Could not read the digest of the published image $IMAGE:latest." >&2
+                exit 1
+              fi
+            fi
+            docker tag "$IMAGE:latest" "nanomail:published-$platform"
+            echo "Pulled $IMAGE:latest for linux/$platform as nanomail:published-$platform."
+          done
           echo "PUBLISHED_REF=$digest" >> "$GITHUB_ENV"
 
       - name: Build fresh image
         run: docker build --pull --no-cache --tag nanomail:rebuild .
 
       # Scan checks
-      - name: Scan published image
+      - name: Scan published image (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
-          image-ref: nanomail:published
+          image-ref: nanomail:published-amd64
           format: json
-          output: published-trivy.json
+          output: published-amd64-trivy.json
           exit-code: '0'
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL,HIGH
 
-      - name: Scan fresh rebuild
+      - name: Scan published image (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        with:
+          image-ref: nanomail:published-arm64
+          format: json
+          output: published-arm64-trivy.json
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Scan fresh rebuild (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
           image-ref: nanomail:rebuild
@@ -96,31 +118,39 @@ jobs:
             ' "$1"
           }
 
-          published_count=$(count_findings published-trivy.json)
+          published_amd64_count=$(count_findings published-amd64-trivy.json)
+          published_arm64_count=$(count_findings published-arm64-trivy.json)
+          published_count=$((published_amd64_count + published_arm64_count))
           rebuilt_count=$(count_findings rebuilt-trivy.json)
           echo "published_count=$published_count" >> "$GITHUB_OUTPUT"
 
-          table_findings published-trivy.json > published-findings.md
+          table_findings published-amd64-trivy.json > published-amd64-findings.md
+          table_findings published-arm64-trivy.json > published-arm64-findings.md
           table_findings rebuilt-trivy.json > rebuilt-findings.md
 
-          echo "Published image: $published_count fixable HIGH or CRITICAL finding(s)."
-          echo "Fresh rebuild: $rebuilt_count fixable HIGH or CRITICAL finding(s)."
+          echo "Published image (linux/amd64): $published_amd64_count fixable HIGH or CRITICAL finding(s)."
+          echo "Published image (linux/arm64): $published_arm64_count fixable HIGH or CRITICAL finding(s)."
+          echo "Fresh rebuild (linux/amd64): $rebuilt_count fixable HIGH or CRITICAL finding(s)."
 
           {
             echo "## Scheduled image scan"
             echo
-            echo "The scheduled scan found **$published_count** HIGH or CRITICAL finding(s) with a fixed version available in the published image."
+            echo "The scheduled scan found **$published_amd64_count** HIGH or CRITICAL finding(s) with a fixed version available in the published \`linux/amd64\` image and **$published_arm64_count** in the published \`linux/arm64\` image."
             echo
             echo "- Published image: \`$PUBLISHED_REF\`"
-            echo "- Fresh rebuild: local image from \`$GITHUB_SHA\`, built with current Alpine packages and not published"
+            echo "- Fresh rebuild: local \`linux/amd64\` image from \`$GITHUB_SHA\`, built with current Alpine packages and not published"
             echo "- Scan time: $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
-            echo "### Published image findings"
+            echo "### Published image: linux/amd64 ($published_amd64_count finding(s))"
             echo
-            cat published-findings.md
+            cat published-amd64-findings.md
             echo
-            echo "### Fresh rebuild"
+            echo "### Published image: linux/arm64 ($published_arm64_count finding(s))"
+            echo
+            cat published-arm64-findings.md
+            echo
+            echo "### Fresh rebuild: linux/amd64"
             echo
             if [ "$rebuilt_count" -eq 0 ]; then
               echo "The fresh rebuild has no fixable HIGH or CRITICAL findings. Publish a new image from the default branch to replace the vulnerable published image."
@@ -132,7 +162,7 @@ jobs:
               echo "The Alpine package repositories may not contain the fixes yet. Check the listed vulnerabilities before publishing a new image."
             fi
             echo
-            echo "_This issue is maintained by the scheduled image checks workflow. The workflow updates this issue on each run and closes it when the published image has no fixable HIGH or CRITICAL findings._"
+            echo "_This issue is maintained by the scheduled image checks workflow. The workflow updates this issue on each run and closes it when the published linux/amd64 and linux/arm64 images have no fixable HIGH or CRITICAL findings._"
           } > issue-body.md
 
       - name: Open or update issue
@@ -163,15 +193,15 @@ jobs:
             | jq -r --arg title "$ISSUE_TITLE" 'first(.[] | select(.title == $title) | .number) // empty')
 
           if [ -n "$issue_number" ]; then
-            gh issue close "$issue_number" --comment "The scheduled image scan at $(date -u '+%Y-%m-%d %H:%M UTC') found no fixable HIGH or CRITICAL findings in the published image."
+            gh issue close "$issue_number" --comment "The scheduled image scan at $(date -u '+%Y-%m-%d %H:%M UTC') found no fixable HIGH or CRITICAL findings in the published linux/amd64 and linux/arm64 images."
             echo "Closed resolved issue #$issue_number."
           else
-            echo "No fixable HIGH or CRITICAL findings in the published image."
+            echo "No fixable HIGH or CRITICAL findings in the published linux/amd64 and linux/arm64 images."
           fi
 
       # Upgrade check
       - name: Run upgrade and restore test
         env:
-          NANOMAIL_PREVIOUS_IMAGE: nanomail:published
+          NANOMAIL_PREVIOUS_IMAGE: nanomail:published-amd64
           NANOMAIL_NEW_IMAGE: nanomail:rebuild
         run: ./scripts/upgrade-test.sh

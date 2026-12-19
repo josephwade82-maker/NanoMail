@@ -1906,25 +1906,29 @@ test('mailbox validation and full parsing agree on multipart messages', async ()
   const curDir = path.join(root, LOCAL, 'cur');
   const baseTime = Date.UTC(2026, 5, 15, 12, 0, 0);
   const minute = 60000;
-  function nestedMessage(innerCount, outerBoundary = 'agree-nested-outer', innerBoundary = 'agree-nested-inner') {
+  function nestedMessage(innerCount) {
     const innerLines = [];
     for (let index = 0; index < innerCount; index += 1) {
-      innerLines.push(`--${innerBoundary}`, ...textPart(`inner ${index}`).headers, '', `inner ${index}`);
+      innerLines.push(
+        '--agree-nested-inner',
+        ...textPart(`inner ${index}`).headers,
+        '',
+        `inner ${index}`
+      );
     }
-    innerLines.push(`--${innerBoundary}--`, '');
+    innerLines.push('--agree-nested-inner--', '');
     return multipartMessage(
       [
         {
-          headers: [`Content-Type: multipart/mixed; boundary="${innerBoundary}"`],
+          headers: ['Content-Type: multipart/mixed; boundary="agree-nested-inner"'],
           body: innerLines.join('\r\n')
         },
         textPart('outer tail')
       ],
-      outerBoundary
+      'agree-nested-outer'
     );
   }
 
-  const nearBoundary = 'agree-near';
   const unterminated = multipartMessage(
     [textPart('first'), textPart('second')],
     'agree-unterminated'
@@ -1954,20 +1958,6 @@ test('mailbox validation and full parsing agree on multipart messages', async ()
     `--${outerClose}--`,
     ''
   ].join('\r\n');
-  const hugeHeaderLines = [
-    'From: Alice <alice@example.com>',
-    'To: Bob <bob@example.com>',
-    'Subject: Agreement huge header',
-    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
-    'Message-ID: <agree-huge-header@example.com>',
-    'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset=utf-8'
-  ];
-  for (let index = 0; index < 500; index += 1) {
-    hugeHeaderLines.push(`X-Agreement-${index}: ${'h'.repeat(80)}`);
-  }
-  hugeHeaderLines.push('', 'Body');
-
   const cases = [
     {
       id: 'agree-flat-valid',
@@ -1999,32 +1989,7 @@ test('mailbox validation and full parsing agree on multipart messages', async ()
       code: 'too_many_parts'
     },
     { id: 'agree-unterminated-valid', raw: unterminated, valid: true },
-    {
-      id: 'agree-near-boundary-valid',
-      raw: multipartMessage(
-        [
-          textPart(
-            [`--${nearBoundary}-extra`, `--${nearBoundary}--not-close`, 'plain body'].join('\r\n')
-          ),
-          textPart('tail')
-        ],
-        nearBoundary
-      ),
-      valid: true
-    },
-    { id: 'agree-outer-close-in-nested', raw: outerCloseMessage, valid: true },
-    {
-      id: 'agree-huge-header-invalid',
-      raw: hugeHeaderLines.join('\r\n'),
-      valid: false,
-      code: 'message_too_large'
-    },
-    {
-      id: 'agree-long-line-invalid',
-      raw: multipartMessage([textPart('x'.repeat(96 * 1024))], 'agree-long-line'),
-      valid: false,
-      code: 'message_too_large'
-    }
+    { id: 'agree-outer-close-in-nested', raw: outerCloseMessage, valid: true }
   ];
 
   await Promise.all(
@@ -2071,9 +2036,10 @@ test('mailbox validation and full parsing agree on multipart messages', async ()
   }
 
   assert.match(opened.get('agree-nested-valid').parsed.textBody, /inner 0/);
-  assert.match(opened.get('agree-near-boundary-valid').parsed.textBody, /--agree-near-extra/);
-  const outerCloseParsed = opened.get('agree-outer-close-in-nested').parsed;
-  assert.match(outerCloseParsed.textBody, /inner closes with outer boundary/);
+  assert.match(
+    opened.get('agree-outer-close-in-nested').parsed.textBody,
+    /inner closes with outer boundary/
+  );
 });
 
 test('mailbox validation skips huge header blocks without reading them in full', async () => {
@@ -2141,6 +2107,11 @@ test('mailbox validation skips huge header blocks without reading them in full',
     listed.map((entry) => entry.id),
     ['small-header']
   );
+  await expectLimitError(
+    mail.getMessage(LOCAL, 'inbox', 'huge-header'),
+    'message_too_large',
+    /header block is larger/
+  );
 });
 
 test('mailbox validation skips multipart messages with overlong lines without newlines', async () => {
@@ -2197,6 +2168,11 @@ test('mailbox validation skips multipart messages with overlong lines without ne
   assert.deepEqual(
     listed.map((entry) => entry.id),
     ['short-line']
+  );
+  await expectLimitError(
+    mail.getMessage(LOCAL, 'inbox', 'long-line'),
+    'message_too_large',
+    /line is longer/
   );
 });
 

@@ -1,7 +1,9 @@
 # NanoMail - Alpine Linux mail server + Svelte webmail + RSPAMD
+# Base image digests are updated by Dependabot.
+
 # Stage 1: build the SvelteKit webmail client on the build host.
 # The webmail output is static JavaScript and does not depend on the target CPU.
-FROM --platform=$BUILDPLATFORM node:22-alpine AS webbuild
+FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS webbuild
 WORKDIR /app
 COPY webmail/package.json webmail/package-lock.json ./
 RUN npm ci
@@ -9,7 +11,7 @@ COPY webmail/ ./
 RUN npm run build
 
 # Stage 2: runtime on Alpine Linux
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 RUN apk upgrade --no-cache \
  && apk add --no-cache \
       opensmtpd \

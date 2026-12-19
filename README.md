@@ -506,7 +506,7 @@ NANOMAIL_NEW_IMAGE=nanomail:local \
 ./scripts/upgrade-test.sh
 ```
 
-The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. The scheduled **Scheduled upgrade test** workflow runs this test with the published `:latest` image and a fresh build from the default branch.
+The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. The scheduled **Scheduled image checks** workflow runs the image scan and this upgrade test with one pull of the published `:latest` image and one fresh build from the default branch.
 
 ## Integration tests
 

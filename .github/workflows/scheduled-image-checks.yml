@@ -1,4 +1,4 @@
-name: Scheduled image scan
+name: Scheduled image checks
 
 on:
   schedule:
@@ -9,10 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  scan:
-    name: Rebuild and scan published image
+  image-checks:
+    name: Scan image and test upgrade
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: read
@@ -29,9 +29,7 @@ jobs:
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Build fresh image
-        run: docker build --pull --no-cache --tag nanomail:rebuild .
-
+      # Shared images for the scan checks and the upgrade check.
       - name: Pull published image
         run: |
           set -euo pipefail
@@ -48,6 +46,10 @@ jobs:
           docker tag "$IMAGE:latest" nanomail:published
           echo "PUBLISHED_REF=$digest" >> "$GITHUB_ENV"
 
+      - name: Build fresh image
+        run: docker build --pull --no-cache --tag nanomail:rebuild .
+
+      # Scan checks
       - name: Scan published image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
@@ -130,7 +132,7 @@ jobs:
               echo "The Alpine package repositories may not contain the fixes yet. Check the listed vulnerabilities before publishing a new image."
             fi
             echo
-            echo "_This issue is maintained by the scheduled image scan workflow. The workflow updates this issue on each run and closes it when the published image has no fixable HIGH or CRITICAL findings._"
+            echo "_This issue is maintained by the scheduled image checks workflow. The workflow updates this issue on each run and closes it when the published image has no fixable HIGH or CRITICAL findings._"
           } > issue-body.md
 
       - name: Open or update issue
@@ -166,3 +168,10 @@ jobs:
           else
             echo "No fixable HIGH or CRITICAL findings in the published image."
           fi
+
+      # Upgrade check
+      - name: Run upgrade and restore test
+        env:
+          NANOMAIL_PREVIOUS_IMAGE: nanomail:published
+          NANOMAIL_NEW_IMAGE: nanomail:rebuild
+        run: ./scripts/upgrade-test.sh

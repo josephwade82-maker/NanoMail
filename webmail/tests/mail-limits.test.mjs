@@ -2599,6 +2599,51 @@ test('multipart boundaries match exactly and flush an unterminated final part', 
   assert.equal(attachment.data.toString('utf8'), 'tail-data');
 });
 
+test('marking a message read does not overwrite an existing file in cur', async () => {
+  setLimits({ messageSize: '64K' });
+  const curDir = path.join(root, LOCAL, 'cur');
+  const newDir = path.join(root, LOCAL, 'new');
+  const stamp = new Date(Date.UTC(2026, 9, 3, 12, 0, 0));
+  const existing = simpleMessage({
+    subject: 'Existing read copy',
+    body: 'Existing cur copy must stay intact',
+    date: stamp.toUTCString()
+  });
+  const unread = simpleMessage({
+    subject: 'Unread copy with same base',
+    body: 'Unread copy should stay in new',
+    date: stamp.toUTCString()
+  });
+  await writeMessage('collision:2,S', existing, 'cur');
+  await writeMessage('collision', unread, 'new');
+  await fs.utimes(path.join(curDir, 'collision:2,S'), stamp, stamp);
+  await fs.utimes(path.join(newDir, 'collision'), stamp, stamp);
+
+  const opened = await mail.getMessage(LOCAL, 'inbox', 'collision');
+  assert.ok(opened);
+  assert.equal(opened.subject, 'Unread copy with same base');
+  assert.equal(await fs.readFile(path.join(curDir, 'collision:2,S'), 'utf8'), existing);
+  assert.equal(await fs.readFile(path.join(newDir, 'collision'), 'utf8'), unread);
+
+  const normalRaw = simpleMessage({
+    subject: 'Normal unread copy',
+    body: 'Move to cur when read',
+    date: stamp.toUTCString()
+  });
+  await writeMessage('normal-unread', normalRaw, 'new');
+  const normalOpened = await mail.getMessage(LOCAL, 'inbox', 'normal-unread');
+  assert.ok(normalOpened);
+  assert.equal(await fs.readFile(path.join(curDir, 'normal-unread:2,S'), 'utf8'), normalRaw);
+  await assert.rejects(fs.access(path.join(newDir, 'normal-unread')), { code: 'ENOENT' });
+
+  const page = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(page.total, 2);
+  const collision = page.messages.find((entry) => entry.id === 'collision');
+  assert.ok(collision);
+  assert.equal(collision.unread, true);
+  assert.equal(page.messages.find((entry) => entry.id === 'normal-unread')?.unread, false);
+});
+
 test('quoted MIME parameters keep semicolons and escaped quotes in filenames', async () => {
   setLimits({ messageSize: '64K', attachmentSize: '1K', parts: '10' });
   const boundary = 'quoted-params-boundary';

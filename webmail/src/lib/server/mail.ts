@@ -760,9 +760,16 @@ async function markSeen(file: LocatedFile): Promise<void> {
   const flags = Array.from(new Set((flagsOf(file.name) + 'S').split(''))).sort().join('');
   const target = path.join(file.dir, 'cur', `${file.base}:2,${flags}`);
   try {
-    await fs.rename(file.filePath, target);
+    // Link first so an existing file in cur is never replaced by a rename.
+    await fs.link(file.filePath, target);
   } catch {
-    // Leave the message where it is if the rename fails.
+    // Leave the message where it is if the target already exists or linking fails.
+    return;
+  }
+  try {
+    await fs.unlink(file.filePath);
+  } catch {
+    // The linked copy is safe; leave the old name if cleanup fails.
   }
 }
 

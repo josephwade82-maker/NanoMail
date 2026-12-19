@@ -38,67 +38,36 @@ export function encodePagePosition(position: PagePosition): string {
   );
 }
 
-function positionPayload(position: PagePosition | undefined): [number, string] | null {
-  return position ? [position.dateMs, position.base] : null;
-}
-
-function encodeMarkerPayload(
-  page: number,
-  ranges: PageRange[],
-  live: boolean,
-  boundary: PagePosition | undefined,
-  ceiling: PagePosition | undefined,
-  ceilingPage: number | undefined
-): string {
-  return Buffer.from(
-    JSON.stringify([
-      page,
-      ranges.map((range) => [
-        range.first.dateMs,
-        range.first.base,
-        range.last.dateMs,
-        range.last.base
-      ]),
-      live ? 1 : 0,
-      positionPayload(boundary),
-      positionPayload(ceiling),
-      ceilingPage ?? null
-    ]),
-    'utf8'
-  ).toString('base64url');
+function encodeMarkerPayload(marker: PageMarker, ranges: PageRange[], live: boolean): string {
+  const payload: unknown[] = [
+    marker.page,
+    ranges.map((range) => [
+      range.first.dateMs,
+      range.first.base,
+      range.last.dateMs,
+      range.last.base
+    ])
+  ];
+  if (live) payload.push(1);
+  if (live && marker.boundary) {
+    payload.push([marker.boundary.dateMs, marker.boundary.base]);
+  }
+  if (marker.ceiling && marker.ceilingPage !== undefined) {
+    payload.push([marker.ceiling.dateMs, marker.ceiling.base, marker.ceilingPage]);
+  }
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
 export function encodePageMarker(marker: PageMarker): string {
   if (marker.live) {
-    return encodeMarkerPayload(
-      marker.page,
-      [],
-      true,
-      marker.boundary,
-      marker.ceiling,
-      marker.ceilingPage
-    );
+    return encodeMarkerPayload(marker, [], true);
   }
   const ranges = marker.ranges.slice(-MAX_MARKER_RANGES);
   for (let count = ranges.length; count > 1; count -= 1) {
-    const encoded = encodeMarkerPayload(
-      marker.page,
-      ranges.slice(-count),
-      false,
-      undefined,
-      marker.ceiling,
-      marker.ceilingPage
-    );
+    const encoded = encodeMarkerPayload(marker, ranges.slice(-count), false);
     if (encoded.length <= MAX_MARKER_LENGTH) return encoded;
   }
-  return encodeMarkerPayload(
-    marker.page,
-    ranges.slice(-1),
-    false,
-    undefined,
-    marker.ceiling,
-    marker.ceilingPage
-  );
+  return encodeMarkerPayload(marker, ranges.slice(-1), false);
 }
 
 function parseMarkerParts(value: string | null): unknown[] | null {
@@ -145,78 +114,77 @@ function parsePageRanges(parts: unknown[]): PageRange[] | null {
   return ranges;
 }
 
-function parseOptionalPosition(value: unknown): PagePosition | null | undefined {
-  if (value === null) return undefined;
-  if (!Array.isArray(value)) return null;
-  return parsePositionAt(value, 0);
+function parseCeiling(
+  value: unknown,
+  markerPage: number
+): { ceiling: PagePosition; ceilingPage: number } | null {
+  if (!Array.isArray(value) || value.length !== 3) return null;
+  const ceiling = parsePositionAt(value, 0);
+  const ceilingPage = value[2];
+  if (
+    !ceiling ||
+    typeof ceilingPage !== 'number' ||
+    !Number.isSafeInteger(ceilingPage) ||
+    ceilingPage < markerPage
+  ) {
+    return null;
+  }
+  return { ceiling, ceilingPage };
 }
 
 export function parsePageMarker(value: string | null): PageMarker | null {
   const parts = parseMarkerParts(value);
-  if (!parts) return null;
   if (
-    !(
-      parts.length >= 2 &&
-      parts.length <= 6 &&
-      typeof parts[0] === 'number' &&
-      Number.isSafeInteger(parts[0]) &&
-      parts[0] > 0 &&
-      Array.isArray(parts[1])
-    )
+    !parts ||
+    parts.length < 2 ||
+    parts.length > 5 ||
+    typeof parts[0] !== 'number' ||
+    !Number.isSafeInteger(parts[0]) ||
+    parts[0] <= 0 ||
+    !Array.isArray(parts[1])
   ) {
     return null;
   }
-  if (parts.length === 2) {
-    const ranges = parsePageRanges(parts[1]);
-    return ranges && ranges.length > 0
-      ? { page: parts[0], ranges: ranges.slice(-MAX_MARKER_RANGES) }
-      : null;
-  }
-  if (parts.length === 6 && (parts[2] === 0 || parts[2] === 1)) {
-    const live = parts[2] === 1;
-    if (live && parts[1].length !== 0) return null;
-    let ranges: PageRange[] = [];
-    if (!live) {
-      const parsed = parsePageRanges(parts[1]);
-      if (!parsed) return null;
-      ranges = parsed.slice(-MAX_MARKER_RANGES);
-    }
-    const boundary = parseOptionalPosition(parts[3]);
-    const ceiling = parseOptionalPosition(parts[4]);
-    if (boundary === null || ceiling === null) return null;
-    let ceilingPage: number | undefined;
-    if (parts[5] !== null) {
-      if (
-        typeof parts[5] !== 'number' ||
-        !Number.isSafeInteger(parts[5]) ||
-        parts[5] <= 0
-      ) {
-        return null;
-      }
-      ceilingPage = parts[5];
-    }
-    if ((ceiling === undefined) !== (ceilingPage === undefined)) return null;
-    return {
-      page: parts[0],
-      ranges,
-      ...(live ? { live: true } : {}),
-      ...(boundary ? { boundary } : {}),
-      ...(ceiling ? { ceiling } : {}),
-      ...(ceilingPage !== undefined ? { ceilingPage } : {})
-    };
-  }
-  if (parts.length === 3 || parts.length === 4) {
-    if (parts[2] !== 1 || parts[1].length !== 0) return null;
+  if (parts[2] === 1) {
+    if (parts[1].length !== 0) return null;
+    const rest = parts.slice(3);
+    let offset = 0;
     let boundary: PagePosition | undefined;
-    if (parts.length === 4) {
-      if (!Array.isArray(parts[3])) return null;
-      const parsed = parsePositionAt(parts[3], 0);
+    let ceiling: Pick<PageMarker, 'ceiling' | 'ceilingPage'> | null = null;
+    const first = rest[0];
+    if (Array.isArray(first) && first.length === 2) {
+      const parsed = parsePositionAt(first, 0);
       if (!parsed) return null;
       boundary = parsed;
+      offset = 1;
     }
-    return boundary
-      ? { page: parts[0], ranges: [], live: true, boundary }
-      : { page: parts[0], ranges: [], live: true };
+    if (offset < rest.length) {
+      ceiling = parseCeiling(rest[offset], parts[0]);
+      if (!ceiling) return null;
+      offset += 1;
+    }
+    if (offset !== rest.length) return null;
+    return {
+      page: parts[0],
+      ranges: [],
+      live: true,
+      ...(boundary ? { boundary } : {}),
+      ...(ceiling ?? {})
+    };
+  }
+  const ranges = parsePageRanges(parts[1]);
+  if (!ranges) return null;
+  if (parts.length === 2) {
+    return { page: parts[0], ranges: ranges.slice(-MAX_MARKER_RANGES) };
+  }
+  if (parts.length === 3) {
+    const ceiling = parseCeiling(parts[2], parts[0]);
+    if (!ceiling) return null;
+    return {
+      page: parts[0],
+      ranges: ranges.slice(-MAX_MARKER_RANGES),
+      ...ceiling
+    };
   }
   return null;
 }

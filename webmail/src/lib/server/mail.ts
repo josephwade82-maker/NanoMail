@@ -1141,20 +1141,13 @@ export async function listMailboxPage(
     : olderMarker?.live
       ? olderMarker
       : null;
-  const ceilingMarker = liveMarker
-    ? liveMarker
-    : olderMarker?.ceiling
-      ? olderMarker
-      : newerMarker?.ceiling
-        ? newerMarker
-        : null;
+  const ceilingMarker = [liveMarker, olderMarker, newerMarker].find(
+    (marker) => marker?.ceiling
+  );
   const activeCeiling =
-    ceilingMarker?.ceiling &&
-    ceilingMarker.ceilingPage !== undefined &&
-    ceilingMarker.page <= ceilingMarker.ceilingPage
-      ? ceilingMarker.ceiling
-      : undefined;
-  const activeCeilingPage = activeCeiling ? ceilingMarker?.ceilingPage : undefined;
+    ceilingMarker?.ceiling && ceilingMarker.ceilingPage !== undefined
+      ? { position: ceilingMarker.ceiling, page: ceilingMarker.ceilingPage }
+      : null;
   const hasMarker =
     liveMarker !== null || olderKey !== null || newerKey !== null || newerRange !== null;
   const requested =
@@ -1170,10 +1163,7 @@ export async function listMailboxPage(
     }
   } else if (hasMarker) {
     candidates = visibleGroups.filter((group) => {
-      if (
-        activeCeiling &&
-        compareGroupOrder(activeCeiling, group) <= 0
-      ) {
+      if (activeCeiling && compareGroupOrder(activeCeiling.position, group) <= 0) {
         return false;
       }
       if (olderKey && compareGroupOrder(olderKey, group) >= 0) return false;
@@ -1361,10 +1351,8 @@ export async function listMailboxPage(
     : null;
   const newerRanges = olderStack ?? newerStack?.slice(0, -1) ?? null;
   function ceilingForTarget(targetPage: number): Pick<PageMarker, 'ceiling' | 'ceilingPage'> {
-    if (!activeCeiling || activeCeilingPage === undefined || targetPage > activeCeilingPage) {
-      return {};
-    }
-    return { ceiling: activeCeiling, ceilingPage: activeCeilingPage };
+    if (!activeCeiling || targetPage > activeCeiling.page) return {};
+    return { ceiling: activeCeiling.position, ceilingPage: activeCeiling.page };
   }
   const olderTarget = responsePage + 1;
   const newerTarget = Math.max(1, responsePage - 1);
@@ -1396,7 +1384,7 @@ export async function listMailboxPage(
               ranges: [],
               live: true,
               ...(currentRange ? { boundary: currentRange.first } : {}),
-              ...(activeCeiling && activeCeilingPage !== undefined
+              ...(activeCeiling
                 ? ceilingForTarget(newerTarget)
                 : currentRange
                   ? { ceiling: currentRange.first, ceilingPage: newerTarget }

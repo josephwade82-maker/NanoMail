@@ -1708,13 +1708,26 @@ test('delete beyond the marker cap keeps backward and forward bounds exact', asy
         : pageNumber === 6
           ? 5 * pageSize + 1
           : (pageNumber - 1) * pageSize;
-    const rangeEnd =
-      pageNumber <= 5
-        ? pageNumber * pageSize
-        : pageNumber === 6
-          ? rangeStart + expectedIds.length - 1
-          : pageNumber * pageSize - 1;
+    const rangeEnd = rangeStart + expectedIds.length - 1;
     return { expectedIds, rangeStart, rangeEnd };
+  }
+
+  function assertPages(pages) {
+    for (let index = 0; index < pages.length; index += 1) {
+      const page = pages[index];
+      const pageNumber = index + 1;
+      const { expectedIds, rangeStart, rangeEnd } = expectedPage(pageNumber);
+      assert.equal(page.page, pageNumber);
+      assert.equal(page.total, total - 1);
+      assert.equal(page.totalPages, pageCount);
+      assert.deepEqual(
+        page.messages.map((entry) => entry.id),
+        expectedIds
+      );
+      assert.equal(page.rangeStart, rangeStart);
+      assert.equal(page.rangeEnd, rangeEnd);
+      assert.equal(page.messages.length, rangeEnd - rangeStart + 1);
+    }
   }
 
   const backward = [reloadedLast];
@@ -1730,21 +1743,7 @@ test('delete beyond the marker cap keeps backward and forward bounds exact', asy
     backward.push(loaded);
   }
   backward.reverse();
-  for (let index = 0; index < backward.length; index += 1) {
-    const page = backward[index];
-    const pageNumber = index + 1;
-    const { expectedIds, rangeStart, rangeEnd } = expectedPage(pageNumber);
-    assert.equal(page.page, pageNumber);
-    assert.equal(page.total, total - 1);
-    assert.equal(page.totalPages, pageCount);
-    assert.deepEqual(
-      page.messages.map((entry) => entry.id),
-      expectedIds
-    );
-    assert.equal(page.rangeStart, rangeStart);
-    assert.equal(page.rangeEnd, rangeEnd);
-    assert.equal(page.messages.length, rangeEnd - rangeStart + 1);
-  }
+  assertPages(backward);
 
   const forwardAfter = [backward[0]];
   for (let page = 2; page <= pageCount; page += 1) {
@@ -1758,21 +1757,7 @@ test('delete beyond the marker cap keeps backward and forward bounds exact', asy
     });
     forwardAfter.push(loaded);
   }
-  for (let index = 0; index < forwardAfter.length; index += 1) {
-    const page = forwardAfter[index];
-    const pageNumber = index + 1;
-    const { expectedIds, rangeStart, rangeEnd } = expectedPage(pageNumber);
-    assert.equal(page.page, pageNumber);
-    assert.equal(page.total, total - 1);
-    assert.equal(page.totalPages, pageCount);
-    assert.deepEqual(
-      page.messages.map((entry) => entry.id),
-      expectedIds
-    );
-    assert.equal(page.rangeStart, rangeStart);
-    assert.equal(page.rangeEnd, rangeEnd);
-    assert.equal(page.messages.length, rangeEnd - rangeStart + 1);
-  }
+  assertPages(forwardAfter);
 });
 
 test('mailbox index refreshes by filename changes without a full scan or stat pass', async () => {

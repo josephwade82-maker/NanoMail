@@ -942,6 +942,63 @@ test('page markers keep later pages stable after an earlier inbox message is del
   );
 });
 
+test('full anchored page reports the actual range after an earlier message moves', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 11, 3, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-range-move',
+    total,
+    baseTime,
+    folder: '.Junk',
+    label: 'Junk range move',
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'junk', 1);
+  assert.equal(first.messages.length, 300);
+  assert.equal(typeof first.snapshot, 'string');
+  assert.equal(typeof first.olderMarker, 'string');
+  const snapshot = first.snapshot;
+  const olderMarker = first.olderMarker;
+  assert.ok(snapshot);
+  assert.ok(olderMarker);
+
+  assert.equal(await mail.moveMessageToInbox(LOCAL, ids[500]), 'moved');
+
+  const page2 = await junkRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/junk?page=2&snapshot=${encodeURIComponent(snapshot)}&olderThan=${encodeURIComponent(olderMarker)}`
+    )
+  });
+  assert.equal(page2.total, total - 1);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.messages.length, 300);
+  assert.equal(page2.messages[0].id, ids[349]);
+  assert.equal(page2.messages[299].id, ids[50]);
+  assert.equal(page2.messages.some((entry) => entry.id === ids[500]), false);
+  assert.equal(page2.rangeStart, 300);
+  assert.equal(page2.rangeEnd, 599);
+
+  assert.equal(typeof page2.olderMarker, 'string');
+  const page3 = await mail.listMailboxPage(
+    LOCAL,
+    'junk',
+    3,
+    snapshot,
+    page2.olderMarker
+  );
+  assert.equal(page3.total, total - 1);
+  assert.equal(page3.page, 3);
+  assert.equal(page3.messages.length, 50);
+  assert.equal(page3.messages[0].id, ids[49]);
+  assert.equal(page3.messages[49].id, ids[0]);
+  assert.equal(page3.rangeStart, 600);
+  assert.equal(page3.rangeEnd, 649);
+});
+
 test('anchored page stays reachable when earlier deletes shrink the mailbox to one page', async () => {
   setLimits({ messageSize: '64K' });
   const total = 301;

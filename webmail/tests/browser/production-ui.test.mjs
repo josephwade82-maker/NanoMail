@@ -806,7 +806,7 @@ test('production anchored page shows the correct range after a junk message move
   const baseTime = Date.UTC(2021, 6, 1, 12, 0, 0);
   const createdFiles = [];
   await Promise.all(
-    Array.from({ length: 302 }, async (_, index) => {
+    Array.from({ length: 650 }, async (_, index) => {
       const id = `range-move-${String(index).padStart(3, '0')}`;
       const stamp = new Date(baseTime + index * 60000);
       const filePath = path.join(junkDir, `${id}:2,S`);
@@ -830,8 +830,8 @@ test('production anchored page shows the correct range after a junk message move
   const { context, page } = await newPage({ authenticated: true });
   try {
     await page.goto(`${baseUrl}/junk`, { waitUntil: 'networkidle' });
-    await page.locator('.topbar .count', { hasText: '302 messages' }).waitFor();
-    await page.getByText('Showing 1–300 of 302', { exact: true }).waitFor();
+    await page.locator('.topbar .count', { hasText: '650 messages' }).waitFor();
+    await page.getByText('Showing 1–300 of 650', { exact: true }).waitFor();
     const older = page.getByRole('link', { name: 'Load older', exact: true });
     const olderHref = await older.getAttribute('href');
     assert.match(
@@ -841,20 +841,21 @@ test('production anchored page shows the correct range after a junk message move
 
     await page.locator('.list .row').first().getByRole('button', { name: 'Move to Inbox' }).click();
     await page.waitForURL(/\/junk$/);
-    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
-    await page.getByText('Showing 1–300 of 301', { exact: true }).waitFor();
+    await page.locator('.topbar .count', { hasText: '649 messages' }).waitFor();
+    await page.getByText('Showing 1–300 of 649', { exact: true }).waitFor();
 
     await page.goto(`${baseUrl}${olderHref}`, { waitUntil: 'networkidle' });
-    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
-    await page.getByText('Showing 300–301 of 301', { exact: true }).waitFor();
-    await page.getByText('Range move message 1', { exact: true }).waitFor();
-    await page.getByText('Range move message 0', { exact: true }).waitFor();
-    assert.equal(await page.locator('.list .row').count(), 2);
-    assert.equal(await page.getByText('Range move message 2', { exact: true }).count(), 0);
+    await page.locator('.topbar .count', { hasText: '649 messages' }).waitFor();
+    await page.getByText('Showing 300–599 of 649', { exact: true }).waitFor();
+    await page.getByText('Range move message 349', { exact: true }).waitFor();
+    await page.getByText('Range move message 50', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 300);
+    assert.equal(await page.getByText('Range move message 350', { exact: true }).count(), 0);
+    assert.equal(await page.getByText('Range move message 49', { exact: true }).count(), 0);
   } finally {
     await context.close();
     await Promise.all(createdFiles.map((filePath) => fs.rm(filePath, { force: true })));
-    await fs.rm(path.join(inboxCurDir, 'range-move-301:2,S'), { force: true });
+    await fs.rm(path.join(inboxCurDir, 'range-move-649:2,S'), { force: true });
   }
 });
 

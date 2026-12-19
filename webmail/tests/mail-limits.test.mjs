@@ -23,6 +23,8 @@ let configModule;
 let attachmentRoute;
 let pageRoute;
 let inboxRoute;
+let junkRoute;
+let sentRoute;
 let root;
 
 function delay(ms) {
@@ -118,6 +120,40 @@ async function writeMessage(id, raw, sub = 'new', folder = '') {
   await fs.writeFile(path.join(dir, id), raw);
 }
 
+async function writeNumberedMessages({
+  prefix,
+  total,
+  baseTime,
+  folder = '',
+  label = prefix,
+  sub = () => 'new',
+  fileName = (id) => id
+}) {
+  const ids = Array.from(
+    { length: total },
+    (_, index) => `${prefix}-${String(index).padStart(3, '0')}`
+  );
+  await Promise.all(
+    ids.map(async (id, index) => {
+      const stamp = new Date(baseTime + index * 60000);
+      const dirSub = sub(id, index);
+      const name = fileName(id, index);
+      await writeMessage(
+        name,
+        simpleMessage({
+          subject: `${label} ${index}`,
+          body: `Body for ${label} ${index}`,
+          date: stamp.toUTCString()
+        }),
+        dirSub,
+        folder
+      );
+      await fs.utimes(path.join(root, LOCAL, folder, dirSub, name), stamp, stamp);
+    })
+  );
+  return ids;
+}
+
 async function expectLimitError(promise, code, pattern) {
   await assert.rejects(promise, (err) => {
     assert.ok(err instanceof mail.MailLimitError, `expected MailLimitError, got ${err}`);
@@ -202,6 +238,8 @@ before(async () => {
   attachmentRoute = await vite.ssrLoadModule('/src/routes/(app)/api/attachment/[id]/+server.ts');
   pageRoute = await vite.ssrLoadModule('/src/routes/(app)/mail/[id]/+page.server.ts');
   inboxRoute = await vite.ssrLoadModule('/src/routes/(app)/inbox/+page.server.ts');
+  junkRoute = await vite.ssrLoadModule('/src/routes/(app)/junk/+page.server.ts');
+  sentRoute = await vite.ssrLoadModule('/src/routes/(app)/sent/+page.server.ts');
 });
 
 after(async () => {
@@ -383,6 +421,427 @@ test('mailbox pages reach messages past the 300 cap and report the real total', 
     url: new URL('http://localhost/inbox?page=bad')
   });
   assert.equal(loadedDefault.page, 1);
+});
+
+test('mailbox with exactly 300 messages fits on one page and clamps later page requests', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 300;
+  const baseTime = Date.UTC(2026, 4, 1, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'exact300',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(page1.total, total);
+  assert.equal(page1.unread, 0);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.pageSize, 300);
+  assert.equal(page1.totalPages, 1);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page1.messages[0].id, ids[299]);
+  assert.equal(page1.messages[299].id, ids[0]);
+
+  const page2 = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+  assert.equal(page2.page, 1);
+  assert.equal(page2.totalPages, 1);
+  assert.equal(page2.messages.length, 300);
+  assert.deepEqual(
+    page2.messages.map((entry) => entry.id),
+    page1.messages.map((entry) => entry.id)
+  );
+
+  const loaded = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL('http://localhost/inbox?page=2')
+  });
+  assert.equal(loaded.total, total);
+  assert.equal(loaded.page, 1);
+  assert.equal(loaded.totalPages, 1);
+  assert.equal(loaded.messages.length, 300);
+});
+
+test('mailbox with exactly 301 messages adds a second page and clamps high page numbers', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 301;
+  const baseTime = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'exact301',
+    total,
+    baseTime
+  });
+
+  const page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(page1.total, total);
+  assert.equal(page1.unread, total);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.pageSize, 300);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page1.messages[0].id, ids[300]);
+  assert.equal(page1.messages[299].id, ids[1]);
+
+  const page2 = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+  assert.equal(page2.total, total);
+  assert.equal(page2.unread, total);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.messages.length, 1);
+  assert.equal(page2.messages[0].id, ids[0]);
+
+  const beyond = await mail.listMailboxPage(LOCAL, 'inbox', 99);
+  assert.equal(beyond.page, 2);
+  assert.equal(beyond.totalPages, 2);
+  assert.deepEqual(
+    beyond.messages.map((entry) => entry.id),
+    page2.messages.map((entry) => entry.id)
+  );
+
+  const loaded = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL('http://localhost/inbox?page=2')
+  });
+  assert.equal(loaded.total, total);
+  assert.equal(loaded.unread, total);
+  assert.equal(loaded.page, 2);
+  assert.equal(loaded.totalPages, 2);
+  assert.equal(loaded.messages.length, 1);
+  assert.equal(loaded.messages[0].id, ids[0]);
+});
+
+test('mailbox pages keep read and unread copies distinct and report unread totals per page', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 301;
+  const baseTime = Date.UTC(2026, 6, 1, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'mixed',
+    total,
+    baseTime,
+    sub: (_, index) => (index % 2 === 0 && index % 4 === 0 ? 'new' : 'cur'),
+    fileName: (id, index) => {
+      if (index % 2 === 1) return `${id}:2,S`;
+      return index % 4 === 0 ? id : `${id}:2,F`;
+    }
+  });
+
+  // Add an oversized unread copy for a read message. The readable read copy
+  // must win, and the skipped copy must not add to the unread total.
+  const mixedId = ids[5];
+  const mixedOversized = Buffer.concat([
+    Buffer.from(simpleMessage({ subject: 'Oversized unread copy', body: 'skip me' })),
+    Buffer.alloc(70 * 1024, 0x78)
+  ]);
+  await writeMessage(mixedId, mixedOversized, 'new');
+  const mixedTime = new Date(baseTime + total * 60000);
+  await fs.utimes(path.join(root, LOCAL, 'new', mixedId), mixedTime, mixedTime);
+
+  const page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const page2 = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+
+  // Odd indexes are read (150 total). Even indexes are unread (151 total),
+  // with index 0 on page 2 and the rest spread across page 1.
+  assert.equal(page1.total, total);
+  assert.equal(page1.unread, 151);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page1.messages.filter((entry) => entry.unread).length, 150);
+  assert.equal(page1.messages[0].id, ids[300]);
+  assert.equal(page1.messages[299].id, ids[1]);
+  assert.equal(page1.messages.find((entry) => entry.id === ids[1])?.unread, false);
+  assert.equal(page1.messages.find((entry) => entry.id === ids[2])?.unread, true);
+  assert.equal(page1.messages.find((entry) => entry.id === ids[4])?.unread, true);
+  assert.equal(page1.messages.find((entry) => entry.id === mixedId)?.unread, false);
+
+  assert.equal(page2.total, total);
+  assert.equal(page2.unread, 151);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.messages.length, 1);
+  assert.equal(page2.messages[0].id, ids[0]);
+  assert.equal(page2.messages[0].unread, true);
+
+  const allMessages = [...page1.messages, ...page2.messages];
+  assert.equal(allMessages.length, total);
+  assert.equal(allMessages.filter((entry) => entry.unread).length, 151);
+  assert.equal(allMessages.filter((entry) => !entry.unread).length, 150);
+});
+
+test('empty folders return an empty first page for Inbox, Junk, and Sent', async () => {
+  setLimits({ messageSize: '64K' });
+  for (const folder of ['.Junk', '.Sent']) {
+    for (const sub of ['new', 'cur']) {
+      await fs.mkdir(path.join(root, LOCAL, folder, sub), { recursive: true });
+    }
+  }
+
+  const cases = [
+    ['inbox', inboxRoute],
+    ['junk', junkRoute],
+    ['sent', sentRoute]
+  ];
+  for (const [folder, route] of cases) {
+    for (const requestedPage of [1, 4]) {
+      const page = await mail.listMailboxPage(LOCAL, folder, requestedPage);
+      assert.deepEqual(page, {
+        messages: [],
+        total: 0,
+        unread: 0,
+        page: 1,
+        pageSize: 300,
+        totalPages: 1
+      });
+    }
+    const loaded = await route.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(`http://localhost/${folder}?page=4`)
+    });
+    assert.deepEqual(loaded, {
+      messages: [],
+      total: 0,
+      unread: 0,
+      page: 1,
+      pageSize: 300,
+      totalPages: 1
+    });
+  }
+});
+
+test('Junk and Sent folders page past 300 messages with their own totals', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 301;
+  const junkIds = await writeNumberedMessages({
+    prefix: 'junk',
+    total,
+    baseTime: Date.UTC(2026, 7, 1, 12, 0, 0),
+    folder: '.Junk',
+    label: 'Junk message',
+    sub: (_, index) => (index % 2 === 1 ? 'cur' : 'new'),
+    fileName: (id, index) => (index % 2 === 1 ? `${id}:2,S` : id)
+  });
+  const sentIds = await writeNumberedMessages({
+    prefix: 'sent',
+    total,
+    baseTime: Date.UTC(2026, 7, 2, 12, 0, 0),
+    folder: '.Sent',
+    label: 'Sent message',
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const junkPage1 = await mail.listMailboxPage(LOCAL, 'junk', 1);
+  const junkPage2 = await mail.listMailboxPage(LOCAL, 'junk', 2);
+  assert.equal(junkPage1.total, total);
+  assert.equal(junkPage1.unread, 151);
+  assert.equal(junkPage1.page, 1);
+  assert.equal(junkPage1.totalPages, 2);
+  assert.equal(junkPage1.messages.length, 300);
+  assert.equal(junkPage1.messages[0].id, junkIds[300]);
+  assert.equal(junkPage1.messages[299].id, junkIds[1]);
+  assert.equal(junkPage2.total, total);
+  assert.equal(junkPage2.unread, 151);
+  assert.equal(junkPage2.page, 2);
+  assert.equal(junkPage2.totalPages, 2);
+  assert.equal(junkPage2.messages.length, 1);
+  assert.equal(junkPage2.messages[0].id, junkIds[0]);
+
+  const junkLoaded = await junkRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL('http://localhost/junk?page=2')
+  });
+  assert.equal(junkLoaded.total, total);
+  assert.equal(junkLoaded.unread, 151);
+  assert.equal(junkLoaded.page, 2);
+  assert.equal(junkLoaded.totalPages, 2);
+  assert.deepEqual(
+    junkLoaded.messages.map((entry) => entry.id),
+    junkPage2.messages.map((entry) => entry.id)
+  );
+
+  const sentPage1 = await mail.listMailboxPage(LOCAL, 'sent', 1);
+  const sentPage2 = await mail.listMailboxPage(LOCAL, 'sent', 2);
+  assert.equal(sentPage1.total, total);
+  assert.equal(sentPage1.unread, 0);
+  assert.equal(sentPage1.page, 1);
+  assert.equal(sentPage1.totalPages, 2);
+  assert.equal(sentPage1.messages.length, 300);
+  assert.equal(sentPage1.messages[0].id, sentIds[300]);
+  assert.equal(sentPage1.messages[299].id, sentIds[1]);
+  assert.equal(sentPage2.total, total);
+  assert.equal(sentPage2.unread, 0);
+  assert.equal(sentPage2.page, 2);
+  assert.equal(sentPage2.totalPages, 2);
+  assert.equal(sentPage2.messages.length, 1);
+  assert.equal(sentPage2.messages[0].id, sentIds[0]);
+
+  const sentLoaded = await sentRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL('http://localhost/sent?page=2')
+  });
+  assert.equal(sentLoaded.total, total);
+  assert.equal(sentLoaded.unread, 0);
+  assert.equal(sentLoaded.page, 2);
+  assert.equal(sentLoaded.totalPages, 2);
+  assert.deepEqual(
+    sentLoaded.messages.map((entry) => entry.id),
+    sentPage2.messages.map((entry) => entry.id)
+  );
+});
+
+test('mailbox pages reuse a short-lived index and refresh when the folder changes', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 301;
+  const baseTime = Date.UTC(2026, 2, 1, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+
+  await Promise.all(
+    Array.from({ length: total }, async (_, index) => {
+      const id = `cache-${String(index).padStart(3, '0')}`;
+      const timestamp = new Date(baseTime + index * minute);
+      await writeMessage(
+        id,
+        simpleMessage({
+          subject: `Cache message ${index}`,
+          body: `Body for cache message ${index}`,
+          date: timestamp.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, id), timestamp, timestamp);
+    })
+  );
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(first.total, total);
+  assert.equal(first.messages.length, 300);
+
+  const originalReaddir = fs.readdir;
+  const originalStat = fs.stat;
+  let readdirCalls = 0;
+  let statCalls = 0;
+  fs.readdir = async (...args) => {
+    readdirCalls += 1;
+    return originalReaddir.apply(fs, args);
+  };
+  fs.stat = async (...args) => {
+    statCalls += 1;
+    return originalStat.apply(fs, args);
+  };
+  let second;
+  try {
+    second = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+  } finally {
+    fs.readdir = originalReaddir;
+    fs.stat = originalStat;
+  }
+
+  assert.equal(second.total, total);
+  assert.equal(second.messages.length, 1);
+  assert.equal(second.messages[0].id, 'cache-000');
+  assert.equal(readdirCalls, 0);
+  assert.equal(statCalls, 2);
+
+  await delay(20);
+  const addedTime = new Date(baseTime + total * minute);
+  await writeMessage(
+    'cache-new',
+    simpleMessage({
+      subject: 'New cache message',
+      body: 'Body for new cache message',
+      date: addedTime.toUTCString()
+    }),
+    'cur'
+  );
+  const refreshed = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(refreshed.total, total + 1);
+  assert.equal(refreshed.messages[0].id, 'cache-new');
+
+  await delay(20);
+  await fs.rm(path.join(curDir, 'cache-new'));
+  const removed = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(removed.total, total);
+});
+
+test('mailbox counts skip oversized and broken files and keep older pages reachable', async () => {
+  setLimits({ messageSize: '64K', parts: '2' });
+  const total = 350;
+  const baseTime = Date.UTC(2026, 3, 1, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+
+  await Promise.all(
+    Array.from({ length: total }, async (_, index) => {
+      const id = `valid-${String(index).padStart(3, '0')}`;
+      const timestamp = new Date(baseTime + index * minute);
+      await writeMessage(
+        `${id}:2,S`,
+        simpleMessage({
+          subject: `Valid message ${index}`,
+          body: `Body for valid message ${index}`,
+          date: timestamp.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, `${id}:2,S`), timestamp, timestamp);
+    })
+  );
+
+  const brokenTime = new Date(baseTime + (total + 1) * minute);
+  await writeMessage(
+    'broken',
+    multipartMessage([textPart('first'), textPart('second'), textPart('third')]),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'broken'), brokenTime, brokenTime);
+
+  const oversizedTime = new Date(baseTime + (total + 2) * minute);
+  await writeMessage(
+    'oversized',
+    Buffer.concat([
+      Buffer.from(simpleMessage({ subject: 'Oversized' })),
+      Buffer.alloc(70 * 1024, 0x78)
+    ]),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'oversized'), oversizedTime, oversizedTime);
+
+  const page1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  const page2 = await mail.listMailboxPage(LOCAL, 'inbox', 2);
+
+  assert.equal(page1.total, total);
+  assert.equal(page1.unread, 0);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.messages.length, 300);
+  assert.equal(page2.total, total);
+  assert.equal(page2.unread, 0);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.messages.length, 50);
+
+  const ids = new Set(
+    [...page1.messages, ...page2.messages].map((entry) => entry.id)
+  );
+  assert.equal(ids.size, total);
+  assert.equal(ids.has('broken'), false);
+  assert.equal(ids.has('oversized'), false);
+
+  await delay(20);
+  const addedTime = new Date(baseTime + (total + 3) * minute);
+  await writeMessage(
+    'added',
+    simpleMessage({
+      subject: 'Added message',
+      body: 'Body for added message',
+      date: addedTime.toUTCString()
+    }),
+    'new'
+  );
+  const refreshed = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(refreshed.total, total + 1);
+  assert.equal(refreshed.unread, 1);
 });
 
 test('message size limit accepts the exact limit, rejects larger messages, and skips them in lists', async () => {

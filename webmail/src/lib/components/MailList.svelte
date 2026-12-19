@@ -27,6 +27,7 @@
   const basePath = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
   const newerHref = $derived(page <= 2 ? basePath : `${basePath}?page=${page - 1}`);
   const olderHref = $derived(`${basePath}?page=${page + 1}`);
+  const hasPager = $derived(page > 1 || totalPages > 1);
   const rangeStart = $derived((page - 1) * pageSize + 1);
   const rangeEnd = $derived(Math.min(total, (page - 1) * pageSize + messages.length));
 </script>
@@ -39,8 +40,13 @@
         <path d="M4 7.5l8 5.5 8-5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </span>
-    <strong>{emptyTitle}</strong>
-    <p>{emptyText}</p>
+    {#if total === 0}
+      <strong>{emptyTitle}</strong>
+      <p>{emptyText}</p>
+    {:else}
+      <strong>No readable messages on this page</strong>
+      <p>Use the page links to view other messages.</p>
+    {/if}
   </div>
 {:else}
   <div class="list">
@@ -74,21 +80,27 @@
       </div>
     {/each}
   </div>
-  {#if totalPages > 1}
-    <nav class="pager" aria-label="Message pages">
-      <p class="pager-info">Showing {rangeStart}–{rangeEnd} of {total}</p>
-      <div class="pager-actions">
-        {#if page > 1}
-          <a class="btn btn-small" href={newerHref} rel="prev">
-            <span aria-hidden="true">←</span> Newer
-          </a>
-        {/if}
-        {#if page < totalPages}
-          <a class="btn btn-small btn-primary" href={olderHref} rel="next">
-            Load older <span aria-hidden="true">→</span>
-          </a>
-        {/if}
-      </div>
-    </nav>
-  {/if}
+{/if}
+{#if hasPager}
+  <nav class="pager" aria-label="Message pages">
+    <p class="pager-info">
+      {#if messages.length > 0}
+        Showing {rangeStart}–{rangeEnd} of {total}
+      {:else}
+        No readable messages on this page
+      {/if}
+    </p>
+    <div class="pager-actions">
+      {#if page > 1}
+        <a class="btn btn-small" href={newerHref} rel="prev">
+          <span aria-hidden="true">←</span> Newer
+        </a>
+      {/if}
+      {#if page < totalPages}
+        <a class="btn btn-small btn-primary" href={olderHref} rel="next">
+          Load older <span aria-hidden="true">→</span>
+        </a>
+      {/if}
+    </div>
+  </nav>
 {/if}

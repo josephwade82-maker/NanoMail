@@ -178,6 +178,7 @@ before(async () => {
       MAIL_USERS: 'postmaster',
       MAIL_VUSERS_FILE: vusersFile,
       MAILDIR_ROOT: maildirRoot,
+      WEBMAIL_MAX_MESSAGE_SIZE: '64K',
       FORGEJO_MAILBOX_MAP: ownerMapFile,
       SENDER_LISTS_DIR: senderListsDir,
       SESSION_SECRET,
@@ -342,6 +343,21 @@ test('production inbox pages past the 300-message cap and keeps the real total',
       await fs.utimes(filePath, stamp, stamp);
     })
   );
+  const brokenPath = path.join(bulkDir, 'bulk-broken');
+  const brokenStamp = new Date(baseTime + bulkCount * 60000);
+  await fs.writeFile(
+    brokenPath,
+    `${rawMessage({
+      from: 'Broken Sender <broken@example.com>',
+      to: 'Alice <alice@example.com>',
+      subject: 'Broken oversized message',
+      date: brokenStamp.toUTCString(),
+      messageId: 'bulk-broken@example.com',
+      body: 'This message is too large to open.'
+    })}${'x'.repeat(70 * 1024)}`,
+    'utf8'
+  );
+  await fs.utimes(brokenPath, brokenStamp, brokenStamp);
 
   const { context, page } = await newPage({ authenticated: true });
   try {
@@ -366,7 +382,210 @@ test('production inbox pages past the 300-message cap and keeps the real total',
     assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
   } finally {
     await context.close();
+    await fs.rm(brokenPath, { force: true });
     await Promise.all(bulkIds.map((id) => fs.rm(path.join(bulkDir, id), { force: true })));
+  }
+});
+
+test('production empty Junk and Sent folders show empty states without a pager', { timeout: 45000 }, async () => {
+  const { context, page } = await newPage({ authenticated: true });
+  try {
+    for (const empty of [
+      { path: '/junk', heading: 'Junk', emptyTitle: 'No junk mail' },
+      { path: '/sent', heading: 'Sent', emptyTitle: 'Nothing sent yet' }
+    ]) {
+      await page.goto(`${baseUrl}${empty.path}`, { waitUntil: 'networkidle' });
+      await page.getByRole('heading', { name: empty.heading, exact: true }).waitFor();
+      await page.locator('.topbar .count', { hasText: '0 messages' }).waitFor();
+      await page.getByText(empty.emptyTitle, { exact: true }).waitFor();
+      assert.equal(await page.locator('.list .row').count(), 0);
+      assert.equal(await page.locator('.pager').count(), 0);
+      assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+test('production inbox hides the pager at exactly 300 messages and shows it at 301', { timeout: 60000 }, async () => {
+  const curDir = path.join(maildirRoot, 'alice', 'cur');
+  const baseTime = Date.UTC(2021, 0, 1, 12, 0, 0);
+  const createdFiles = [];
+  await Promise.all(
+    Array.from({ length: 298 }, async (_, index) => {
+      const id = `boundary-${String(index).padStart(3, '0')}`;
+      const stamp = new Date(baseTime + index * 60000);
+      const filePath = path.join(curDir, `${id}:2,S`);
+      createdFiles.push(filePath);
+      await fs.writeFile(
+        filePath,
+        rawMessage({
+          from: `Boundary Sender ${index} <boundary${index}@example.com>`,
+          to: 'Alice <alice@example.com>',
+          subject: `Boundary message ${index}`,
+          date: stamp.toUTCString(),
+          messageId: `${id}@example.com`,
+          body: `Boundary body ${index}`
+        }),
+        'utf8'
+      );
+      await fs.utimes(filePath, stamp, stamp);
+    })
+  );
+
+  const oldestSubject = 'Oldest boundary message';
+  const oldestPath = path.join(curDir, 'boundary-oldest:2,S');
+  const oldestStamp = new Date(baseTime - 60000);
+  createdFiles.push(oldestPath);
+
+  const { context, page } = await newPage({ authenticated: true });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    await page.locator('.topbar .count', { hasText: '300 messages' }).waitFor();
+    await page.getByText('1 unread', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 300);
+    assert.equal(await page.locator('.pager').count(), 0);
+    assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+
+    await fs.writeFile(
+      oldestPath,
+      rawMessage({
+        from: 'Oldest Sender <oldest@example.com>',
+        to: 'Alice <alice@example.com>',
+        subject: oldestSubject,
+        date: oldestStamp.toUTCString(),
+        messageId: 'boundary-oldest@example.com',
+        body: 'This message belongs on page two.'
+      }),
+      'utf8'
+    );
+    await fs.utimes(oldestPath, oldestStamp, oldestStamp);
+
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
+    await page.getByText('1 unread', { exact: true }).waitFor();
+    await page.getByText('Showing 1–300 of 301', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 300);
+    const older = page.getByRole('link', { name: 'Load older', exact: true });
+    assert.equal(await older.getAttribute('href'), '/inbox?page=2');
+    await older.click();
+    await page.waitForURL(/\/inbox\?page=2$/);
+    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
+    await page.getByText('Showing 301–301 of 301', { exact: true }).waitFor();
+    await page.getByText(oldestSubject, { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 1);
+    assert.equal(
+      await page.getByRole('link', { name: 'Newer', exact: true }).getAttribute('href'),
+      '/inbox'
+    );
+    assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+  } finally {
+    await context.close();
+    await Promise.all(createdFiles.map((filePath) => fs.rm(filePath, { force: true })));
+  }
+});
+
+test('production Junk and Sent folders page past 300 messages with mixed read state', { timeout: 60000 }, async () => {
+  const total = 301;
+  const junkDir = path.join(maildirRoot, 'alice', '.Junk');
+  const sentDir = path.join(maildirRoot, 'alice', '.Sent');
+  const createdFiles = [];
+  await Promise.all(
+    Array.from({ length: total }, async (_, index) => {
+      const id = `junk-${String(index).padStart(3, '0')}`;
+      const stamp = new Date(Date.UTC(2021, 1, 1, 12, 0, 0) + index * 60000);
+      const unread = index % 2 === 0;
+      const inNew = unread && index % 4 === 0;
+      const sub = unread ? (inNew ? 'new' : 'cur') : 'cur';
+      const name = unread ? (inNew ? id : `${id}:2,F`) : `${id}:2,S`;
+      const filePath = path.join(junkDir, sub, name);
+      createdFiles.push(filePath);
+      await fs.writeFile(
+        filePath,
+        rawMessage({
+          from: `Spam Sender ${index} <spam${index}@example.com>`,
+          to: 'Alice <alice@example.com>',
+          subject: `Junk message ${index}`,
+          date: stamp.toUTCString(),
+          messageId: `${id}@example.com`,
+          body: `Junk body ${index}`
+        }),
+        'utf8'
+      );
+      await fs.utimes(filePath, stamp, stamp);
+    })
+  );
+  await Promise.all(
+    Array.from({ length: total }, async (_, index) => {
+      const id = `sent-${String(index).padStart(3, '0')}`;
+      const stamp = new Date(Date.UTC(2021, 1, 2, 12, 0, 0) + index * 60000);
+      const filePath = path.join(sentDir, 'cur', `${id}:2,S`);
+      createdFiles.push(filePath);
+      await fs.writeFile(
+        filePath,
+        rawMessage({
+          from: 'Alice <alice@example.com>',
+          to: `Recipient ${index} <recipient${index}@example.com>`,
+          subject: `Sent message ${index}`,
+          date: stamp.toUTCString(),
+          messageId: `${id}@example.com`,
+          body: `Sent body ${index}`
+        }),
+        'utf8'
+      );
+      await fs.utimes(filePath, stamp, stamp);
+    })
+  );
+
+  const { context, page } = await newPage({ authenticated: true });
+  try {
+    await page.goto(`${baseUrl}/junk`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Junk', exact: true }).waitFor();
+    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
+    await page.getByText('151 unread', { exact: true }).waitFor();
+    await page.getByText('Showing 1–300 of 301', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 300);
+    assert.equal(await page.locator('.row.unread').count(), 150);
+    const junkOlder = page.getByRole('link', { name: 'Load older', exact: true });
+    assert.equal(await junkOlder.getAttribute('href'), '/junk?page=2');
+    await junkOlder.click();
+    await page.waitForURL(/\/junk\?page=2$/);
+    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
+    await page.getByText('Showing 301–301 of 301', { exact: true }).waitFor();
+    await page.getByText('Junk message 0', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 1);
+    assert.equal(await page.locator('.row.unread').count(), 1);
+    assert.equal(
+      await page.getByRole('link', { name: 'Newer', exact: true }).getAttribute('href'),
+      '/junk'
+    );
+    assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+
+    await page.goto(`${baseUrl}/sent`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Sent', exact: true }).waitFor();
+    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
+    assert.equal(await page.locator('.topbar .count-unread').count(), 0);
+    await page.getByText('Showing 1–300 of 301', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 300);
+    assert.equal(await page.locator('.row.unread').count(), 0);
+    const sentOlder = page.getByRole('link', { name: 'Load older', exact: true });
+    assert.equal(await sentOlder.getAttribute('href'), '/sent?page=2');
+    await sentOlder.click();
+    await page.waitForURL(/\/sent\?page=2$/);
+    await page.locator('.topbar .count', { hasText: '301 messages' }).waitFor();
+    await page.getByText('Showing 301–301 of 301', { exact: true }).waitFor();
+    await page.getByText('Sent message 0', { exact: true }).waitFor();
+    assert.equal(await page.locator('.list .row').count(), 1);
+    assert.equal(await page.locator('.row.unread').count(), 0);
+    assert.equal(
+      await page.getByRole('link', { name: 'Newer', exact: true }).getAttribute('href'),
+      '/sent'
+    );
+    assert.equal(await page.getByRole('link', { name: 'Load older', exact: true }).count(), 0);
+  } finally {
+    await context.close();
+    await Promise.all(createdFiles.map((filePath) => fs.rm(filePath, { force: true })));
   }
 });
 

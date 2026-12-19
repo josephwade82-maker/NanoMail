@@ -27,6 +27,8 @@ export { sanitizeHtml };
 const HOSTNAME = os.hostname().replace(/[^A-Za-z0-9.-]/g, '') || 'nanomail';
 const EMPTY_BUFFER = Buffer.alloc(0);
 const LIST_LIMIT = 300;
+const LIST_CACHE_TTL_MS = 5_000;
+const LIST_CACHE_MAX_ENTRIES = 64;
 const MEDIA_TYPE_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
 
 interface RawHeader {
@@ -625,6 +627,8 @@ interface ListedFile {
   name: string;
   filePath: string;
   mtimeMs: number;
+  ctimeMs: number;
+  size: number;
 }
 
 async function listFilesWithMtime(dir: string): Promise<ListedFile[]> {
@@ -634,7 +638,7 @@ async function listFilesWithMtime(dir: string): Promise<ListedFile[]> {
       const filePath = path.join(dir, name);
       try {
         const stat = await fs.stat(filePath);
-        return { name, filePath, mtimeMs: stat.mtimeMs };
+        return { name, filePath, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size };
       } catch (err) {
         if (isMissingFileError(err)) return null;
         throw err;
@@ -711,6 +715,8 @@ interface MessageCopy {
   inNew: boolean;
   filePath: string;
   mtimeMs: number;
+  ctimeMs: number;
+  size: number;
 }
 
 interface MessageGroup {
@@ -718,6 +724,26 @@ interface MessageGroup {
   copies: MessageCopy[];
   newestMtime: number;
 }
+
+interface IndexedMessageGroup extends MessageGroup {
+  signature: string;
+}
+
+interface GroupUnreadOverride {
+  signature: string;
+  unread: boolean;
+}
+
+interface MailboxIndex {
+  expiresAt: number;
+  fingerprint: string;
+  validationKey: string;
+  groups: IndexedMessageGroup[];
+  invalid: Map<string, string>;
+  unreadOverrides: Map<string, GroupUnreadOverride>;
+}
+
+const mailboxIndexCache = new Map<string, MailboxIndex>();
 
 export function parsePageParam(value: string | null): number {
   if (!value || !/^[1-9]\d*$/.test(value)) return 1;
@@ -729,18 +755,57 @@ function isUnreadCopy(file: MessageCopy): boolean {
   return file.inNew || !flagsOf(file.name).includes('S');
 }
 
-export async function listMailboxPage(
-  local: string,
-  folder: MailFolder,
-  requestedPage = 1
-): Promise<MailboxPage> {
-  const dir = boxDir(local, folder);
+async function directoryFingerprint(dir: string): Promise<string> {
+  try {
+    const stat = await fs.stat(dir, { bigint: true });
+    return `${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (err) {
+    if (isMissingFileError(err)) return 'missing';
+    throw err;
+  }
+}
+
+async function mailboxFingerprint(dir: string): Promise<string> {
+  const [newDir, curDir] = await Promise.all([
+    directoryFingerprint(path.join(dir, 'new')),
+    directoryFingerprint(path.join(dir, 'cur'))
+  ]);
+  return `${newDir}|${curDir}`;
+}
+
+function groupSignature(group: MessageGroup): string {
+  return group.copies
+    .map((file) => `${file.name}:${file.size}:${file.mtimeMs}:${file.ctimeMs}`)
+    .sort()
+    .join('|');
+}
+
+async function readMailboxIndex(
+  dir: string,
+  fingerprint: string,
+  validationKey: string,
+  previous: MailboxIndex | undefined
+): Promise<MailboxIndex> {
   const files: MessageCopy[] = [];
   for (const file of await listFilesWithMtime(path.join(dir, 'new'))) {
-    files.push({ name: file.name, inNew: true, filePath: file.filePath, mtimeMs: file.mtimeMs });
+    files.push({
+      name: file.name,
+      inNew: true,
+      filePath: file.filePath,
+      mtimeMs: file.mtimeMs,
+      ctimeMs: file.ctimeMs,
+      size: file.size
+    });
   }
   for (const file of await listFilesWithMtime(path.join(dir, 'cur'))) {
-    files.push({ name: file.name, inNew: false, filePath: file.filePath, mtimeMs: file.mtimeMs });
+    files.push({
+      name: file.name,
+      inNew: false,
+      filePath: file.filePath,
+      mtimeMs: file.mtimeMs,
+      ctimeMs: file.ctimeMs,
+      size: file.size
+    });
   }
 
   const groups = new Map<string, MessageGroup>();
@@ -754,47 +819,153 @@ export async function listMailboxPage(
       groups.set(base, { base, copies: [file], newestMtime: file.mtimeMs });
     }
   }
-  const sortedGroups = [...groups.values()].sort(
-    (a, b) => b.newestMtime - a.newestMtime || b.base.localeCompare(a.base)
-  );
-  const total = sortedGroups.length;
-  const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
-  const page = Math.min(
-    Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1,
-    totalPages
-  );
-  const offset = (page - 1) * LIST_LIMIT;
-  // Keep only this page's newest candidates before reading and parsing message bodies.
-  const candidates = sortedGroups.slice(offset, offset + LIST_LIMIT);
-  const totalUnread = sortedGroups.filter((group) => group.copies.some(isUnreadCopy)).length;
-
-  const messages: MailSummary[] = [];
-  let next = 0;
-  const workerCount = Math.min(candidates.length, mailConcurrency());
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      const index = next;
-      next += 1;
-      if (index >= candidates.length) return;
-      const candidate = candidates[index];
-      if (!candidate) return;
-      for (const file of candidate.copies) {
-        try {
-          const summary = await withMailReadSlot(async () => {
-            const { raw, stat } = await readMessageFile(file.filePath);
-            const parsed = parseMail(raw, 'summary');
-            const unread = isUnreadCopy(file);
-            return summarize(candidate.base, raw.length, parsed, unread, stat.mtimeMs);
-          });
-          messages.push(summary);
-          break;
-        } catch {
-          // Try another copy with the same base name.
-        }
+  const sortedGroups: IndexedMessageGroup[] = [...groups.values()]
+    .map((group) => ({ ...group, signature: groupSignature(group) }))
+    .sort((a, b) => b.newestMtime - a.newestMtime || b.base.localeCompare(a.base));
+  const invalid = new Map<string, string>();
+  const unreadOverrides = new Map<string, GroupUnreadOverride>();
+  if (previous && previous.validationKey === validationKey) {
+    for (const group of sortedGroups) {
+      if (previous.invalid.get(group.base) === group.signature) {
+        invalid.set(group.base, group.signature);
+      }
+      const override = previous.unreadOverrides.get(group.base);
+      if (override?.signature === group.signature) {
+        unreadOverrides.set(group.base, override);
       }
     }
-  });
-  await Promise.all(workers);
+  }
+  return {
+    fingerprint,
+    validationKey,
+    expiresAt: Date.now() + LIST_CACHE_TTL_MS,
+    groups: sortedGroups,
+    invalid,
+    unreadOverrides
+  };
+}
+
+function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
+  const now = Date.now();
+  for (const [key, cached] of mailboxIndexCache) {
+    if (cached.expiresAt <= now) mailboxIndexCache.delete(key);
+  }
+  mailboxIndexCache.delete(dir);
+  while (mailboxIndexCache.size >= LIST_CACHE_MAX_ENTRIES) {
+    const oldest = mailboxIndexCache.keys().next().value;
+    if (oldest === undefined) break;
+    mailboxIndexCache.delete(oldest);
+  }
+  mailboxIndexCache.set(dir, entry);
+}
+
+async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
+  const fingerprint = await mailboxFingerprint(dir);
+  const validationKey = `${maxMessageBytes()}:${maxMimeParts()}`;
+  const now = Date.now();
+  const cached = mailboxIndexCache.get(dir);
+  if (
+    cached &&
+    cached.expiresAt > now &&
+    cached.fingerprint === fingerprint &&
+    cached.validationKey === validationKey
+  ) {
+    return cached;
+  }
+  if (cached) mailboxIndexCache.delete(dir);
+  const entry = await readMailboxIndex(dir, fingerprint, validationKey, cached);
+  storeMailboxIndex(dir, entry);
+  return entry;
+}
+
+export async function listMailboxPage(
+  local: string,
+  folder: MailFolder,
+  requestedPage = 1
+): Promise<MailboxPage> {
+  const dir = boxDir(local, folder);
+  const index = await getMailboxIndex(dir);
+  const maxBytes = maxMessageBytes();
+  const sortedGroups = index.groups.filter(
+    (group) =>
+      group.copies.some((copy) => copy.size <= maxBytes) &&
+      index.invalid.get(group.base) !== group.signature
+  );
+  const knownTotal = sortedGroups.length;
+  const knownTotalPages = Math.max(1, Math.ceil(knownTotal / LIST_LIMIT));
+  const page = Math.min(
+    Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1,
+    knownTotalPages
+  );
+  let next = (page - 1) * LIST_LIMIT;
+
+  const messages: MailSummary[] = [];
+  const skippedBases = new Set<string>();
+
+  async function readBatch(batch: IndexedMessageGroup[]): Promise<void> {
+    let batchNext = 0;
+    const workerCount = Math.min(batch.length, mailConcurrency());
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const batchIndex = batchNext;
+        batchNext += 1;
+        if (batchIndex >= batch.length) return;
+        const candidate = batch[batchIndex];
+        if (!candidate) return;
+        let summary: MailSummary | null = null;
+        for (const file of candidate.copies) {
+          try {
+            summary = await withMailReadSlot(async () => {
+              const { raw, stat } = await readMessageFile(file.filePath);
+              const parsed = parseMail(raw, 'summary');
+              const unread = isUnreadCopy(file);
+              return summarize(candidate.base, raw.length, parsed, unread, stat.mtimeMs);
+            });
+            break;
+          } catch {
+            // Try another copy with the same base name.
+          }
+        }
+        if (!summary) {
+          skippedBases.add(candidate.base);
+          index.invalid.set(candidate.base, candidate.signature);
+          index.unreadOverrides.delete(candidate.base);
+          continue;
+        }
+        messages.push(summary);
+        index.invalid.delete(candidate.base);
+        index.unreadOverrides.set(candidate.base, {
+          signature: candidate.signature,
+          unread: summary.unread
+        });
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  // Read only the candidates needed to fill this page. If a file group has no
+  // readable copy, continue to older candidates so skipped files do not leave
+  // holes in pages or block access to older mail.
+  while (messages.length < LIST_LIMIT && next < sortedGroups.length) {
+    const batch = sortedGroups.slice(next, next + LIST_LIMIT - messages.length);
+    next += batch.length;
+    await readBatch(batch);
+  }
+
+  const total = Math.max(0, knownTotal - skippedBases.size);
+  const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
+  let totalUnread = 0;
+  for (const group of sortedGroups) {
+    if (skippedBases.has(group.base) || index.invalid.get(group.base) === group.signature) {
+      continue;
+    }
+    const override = index.unreadOverrides.get(group.base);
+    if (override?.signature === group.signature) {
+      if (override.unread) totalUnread += 1;
+    } else if (group.copies.some((copy) => copy.size <= maxBytes && isUnreadCopy(copy))) {
+      totalUnread += 1;
+    }
+  }
 
   messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
   return {

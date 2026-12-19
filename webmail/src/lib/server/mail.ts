@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   isValidLocalPart,
   mailConcurrency,
@@ -13,6 +13,31 @@ import {
   storageTotalBytes
 } from './config';
 import { sanitizeHtml } from '#lib/sanitizeHtml.mjs';
+import {
+  LIST_LIMIT,
+  compareGroupOrder,
+  encodePageMarker,
+  encodePagePosition,
+  parsePageMarker,
+  parsePagePosition
+} from './mail-paging';
+import {
+  baseName,
+  flagsOf,
+  isFileExistsError,
+  isMissingFileError,
+  isTransientFileError,
+  listFileNames,
+  retryTransientRead,
+  withMailReadSlot
+} from './mail-utils';
+import {
+  createMailboxIndexLoader,
+  isGroupInvalid,
+  isUnreadCopy,
+  type CopyValidation,
+  type IndexedMessageGroup
+} from './mailbox-index';
 import type {
   MailAttachment,
   MailboxPage,
@@ -23,21 +48,15 @@ import type {
 } from '#lib/types';
 
 export { sanitizeHtml };
+export { parsePageParam } from './mail-paging';
 
 const HOSTNAME = os.hostname().replace(/[^A-Za-z0-9.-]/g, '') || 'nanomail';
 const EMPTY_BUFFER = Buffer.alloc(0);
-const LIST_LIMIT = 300;
-const LIST_CACHE_MAX_ENTRIES = 64;
 const SUMMARY_CACHE_MAX_ENTRIES = 4096;
-const VALIDATION_CACHE_VERSION = 2;
-const PARSER_REVISION = 1;
-const VALIDATION_CACHE_DIR = '.nanomail-cache';
 const HEADER_CHUNK_SIZE = 256;
 const MIME_HEADER_LIMIT = 32 * 1024;
 const MIME_LINE_LIMIT = 32 * 1024;
 const MULTIPART_CHUNK_SIZE = 8 * 1024;
-const TRANSIENT_READ_ATTEMPTS = 3;
-const TRANSIENT_READ_RETRY_MS = 10;
 const MEDIA_TYPE_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
 
 type FileHandle = Awaited<ReturnType<typeof fs.open>>;
@@ -70,34 +89,6 @@ export class MailLimitError extends Error {
   }
 }
 
-// Bound the number of messages and attachments read or parsed at the same time.
-let activeMailReads = 0;
-const mailReadWaiters: (() => void)[] = [];
-
-function drainMailReadWaiters(): void {
-  const limit = mailConcurrency();
-  while (activeMailReads < limit && mailReadWaiters.length > 0) {
-    const wake = mailReadWaiters.shift();
-    if (!wake) break;
-    activeMailReads += 1;
-    wake();
-  }
-}
-
-async function withMailReadSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeMailReads < mailConcurrency()) {
-    activeMailReads += 1;
-  } else {
-    await new Promise<void>((resolve) => mailReadWaiters.push(resolve));
-  }
-  try {
-    return await fn();
-  } finally {
-    activeMailReads -= 1;
-    drainMailReadWaiters();
-  }
-}
-
 function messageTooLarge(limit: number): MailLimitError {
   return new MailLimitError('message_too_large', `Message is larger than the ${limit} byte limit`);
 }
@@ -125,16 +116,6 @@ export async function mailboxExists(local: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function baseName(name: string): string {
-  const colon = name.indexOf(':');
-  return colon === -1 ? name : name.slice(0, colon);
-}
-
-function flagsOf(name: string): string {
-  const colon = name.indexOf(':2,');
-  return colon === -1 ? '' : name.slice(colon + 3);
 }
 
 function isValidId(id: string): boolean {
@@ -679,59 +660,6 @@ function summarize(
 // Maildir access
 // ---------------------------------------------------------------------------
 
-function isMissingFileError(err: unknown): boolean {
-  return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
-}
-
-function isFileExistsError(err: unknown): boolean {
-  return (err as NodeJS.ErrnoException | undefined)?.code === 'EEXIST';
-}
-
-const TRANSIENT_FILE_ERROR_CODES = new Set([
-  'EAGAIN',
-  'EBUSY',
-  'EINTR',
-  'EIO',
-  'EMFILE',
-  'ENFILE',
-  'ENOBUFS',
-  'ENOMEM',
-  'ESTALE',
-  'ETIMEDOUT'
-]);
-
-function isTransientFileError(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException | undefined)?.code;
-  return typeof code === 'string' && TRANSIENT_FILE_ERROR_CODES.has(code);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function retryTransientRead<T>(fn: () => Promise<T>): Promise<T> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await fn();
-    } catch (err) {
-      attempt += 1;
-      if (!isTransientFileError(err) || attempt >= TRANSIENT_READ_ATTEMPTS) throw err;
-      await sleep(TRANSIENT_READ_RETRY_MS * attempt);
-    }
-  }
-}
-
-async function listFileNames(dir: string): Promise<string[]> {
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    return entries.filter((e) => e.isFile() && !e.name.startsWith('.')).map((e) => e.name);
-  } catch (err) {
-    if (isMissingFileError(err)) return [];
-    throw err;
-  }
-}
-
 interface LocatedFile {
   dir: string;
   name: string;
@@ -1066,8 +994,6 @@ async function validateMultipartBody(
 // Single-part messages can be checked from their headers without reading the
 // body. Multipart messages scan boundary lines in chunks and stop when the part
 // limit is exceeded, without loading the whole message into memory.
-type CopyValidation = { valid: true; dateMs: number } | { valid: false };
-
 async function validateMessageCopy(filePath: string): Promise<CopyValidation> {
   const limit = maxMessageBytes();
   const handle = await fs.open(filePath, 'r');
@@ -1096,165 +1022,7 @@ async function validateMessageCopy(filePath: string): Promise<CopyValidation> {
   }
 }
 
-interface MessageCopy {
-  name: string;
-  inNew: boolean;
-  filePath: string;
-  mtimeMs: number;
-  ctimeMs: number;
-  size: number;
-}
-
-interface MessageGroup {
-  base: string;
-  copies: MessageCopy[];
-  dateMs: number;
-}
-
-interface IndexedMessageGroup extends MessageGroup {
-  signature: string;
-}
-
-interface GroupUnreadOverride {
-  signature: string;
-  unread: boolean;
-  dateMs: number;
-}
-
-interface MailboxIndex {
-  fingerprint: string;
-  validationKey: string;
-  groups: IndexedMessageGroup[];
-  invalid: Map<string, string>;
-  unreadOverrides: Map<string, GroupUnreadOverride>;
-}
-
-function groupNeedsValidation(
-  invalid: Map<string, string>,
-  unreadOverrides: Map<string, GroupUnreadOverride>,
-  group: IndexedMessageGroup
-): boolean {
-  if (invalid.get(group.base) === group.signature) return false;
-  return unreadOverrides.get(group.base)?.signature !== group.signature;
-}
-
-const mailboxIndexCache = new Map<string, MailboxIndex>();
-
-interface SavedValidation {
-  invalid: Map<string, string>;
-  unreadOverrides: Map<string, GroupUnreadOverride>;
-}
-
-interface SavedValidationEntry {
-  base: string;
-  signature: string;
-  valid: boolean;
-  unread?: boolean;
-  dateMs?: number;
-}
-
-function validationCachePath(dir: string): string {
-  const key = createHash('sha256').update(dir).digest('hex');
-  return path.join(maildirRoot(), VALIDATION_CACHE_DIR, `validation-${key}.json`);
-}
-
-async function readSavedValidation(
-  dir: string,
-  validationKey: string
-): Promise<SavedValidation | null> {
-  try {
-    const raw = await fs.readFile(validationCachePath(dir), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const cache = parsed as {
-      version?: unknown;
-      validationKey?: unknown;
-      entries?: unknown;
-    };
-    if (
-      cache.version !== VALIDATION_CACHE_VERSION ||
-      cache.validationKey !== validationKey ||
-      !Array.isArray(cache.entries)
-    ) {
-      return null;
-    }
-    const invalid = new Map<string, string>();
-    const unreadOverrides = new Map<string, GroupUnreadOverride>();
-    for (const item of cache.entries) {
-      if (!item || typeof item !== 'object') continue;
-      const entry = item as {
-        base?: unknown;
-        signature?: unknown;
-        valid?: unknown;
-        unread?: unknown;
-        dateMs?: unknown;
-      };
-      if (
-        typeof entry.base !== 'string' ||
-        entry.base.length === 0 ||
-        entry.base.length > 255 ||
-        typeof entry.signature !== 'string' ||
-        entry.signature.length === 0
-      ) {
-        continue;
-      }
-      if (entry.valid === true) {
-        if (
-          typeof entry.unread !== 'boolean' ||
-          typeof entry.dateMs !== 'number' ||
-          !Number.isFinite(entry.dateMs) ||
-          !Number.isFinite(new Date(entry.dateMs).getTime())
-        ) {
-          continue;
-        }
-        unreadOverrides.set(entry.base, {
-          signature: entry.signature,
-          unread: entry.unread,
-          dateMs: entry.dateMs
-        });
-      } else if (entry.valid === false) {
-        invalid.set(entry.base, entry.signature);
-      }
-    }
-    return { invalid, unreadOverrides };
-  } catch {
-    return null;
-  }
-}
-
-async function saveMailboxValidation(dir: string, entry: MailboxIndex): Promise<void> {
-  const savedEntries: SavedValidationEntry[] = [];
-  for (const group of entry.groups) {
-    if (entry.invalid.get(group.base) === group.signature) {
-      savedEntries.push({ base: group.base, signature: group.signature, valid: false });
-      continue;
-    }
-    const override = entry.unreadOverrides.get(group.base);
-    if (override?.signature === group.signature) {
-      savedEntries.push({
-        base: group.base,
-        signature: group.signature,
-        valid: true,
-        unread: override.unread,
-        dateMs: override.dateMs
-      });
-    }
-  }
-  const payload = JSON.stringify({
-    version: VALIDATION_CACHE_VERSION,
-    validationKey: entry.validationKey,
-    entries: savedEntries
-  });
-  const filePath = validationCachePath(dir);
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    await fs.writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(tempPath, filePath);
-  } catch {
-    await fs.rm(tempPath, { force: true }).catch(() => undefined);
-  }
-}
+const getMailboxIndex = createMailboxIndexLoader(validateMessageCopy);
 
 interface SummaryCacheEntry {
   sourceName: string;
@@ -1329,392 +1097,6 @@ async function readCachedSummary(
   }
 }
 
-export const MAX_MARKER_RANGES = 8;
-export const MAX_MARKER_LENGTH = 2048;
-
-export function parsePageParam(value: string | null): number {
-  if (!value || !/^[1-9]\d*$/.test(value)) return 1;
-  const page = Number(value);
-  return Number.isSafeInteger(page) ? page : 1;
-}
-
-export interface PagePosition {
-  dateMs: number;
-  base: string;
-}
-
-export interface PageRange {
-  first: PagePosition;
-  last: PagePosition;
-}
-
-export interface PageMarker {
-  page: number;
-  ranges: PageRange[];
-  live?: boolean;
-  boundary?: PagePosition;
-}
-
-export function compareGroupOrder(a: PagePosition, b: PagePosition): number {
-  if (a.dateMs !== b.dateMs) return b.dateMs - a.dateMs;
-  return a.base === b.base ? 0 : a.base < b.base ? 1 : -1;
-}
-
-export function encodePagePosition(position: PagePosition): string {
-  return Buffer.from(JSON.stringify([position.dateMs, position.base]), 'utf8').toString(
-    'base64url'
-  );
-}
-
-function encodeMarkerRanges(page: number, ranges: PageRange[]): string {
-  return Buffer.from(
-    JSON.stringify([
-      page,
-      ranges.map((range) => [
-        range.first.dateMs,
-        range.first.base,
-        range.last.dateMs,
-        range.last.base
-      ])
-    ]),
-    'utf8'
-  ).toString('base64url');
-}
-
-export function encodePageMarker(marker: PageMarker): string {
-  if (marker.live) {
-    const payload: unknown[] = [marker.page, [], 1];
-    if (marker.boundary) {
-      payload.push([marker.boundary.dateMs, marker.boundary.base]);
-    }
-    return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  }
-  const ranges = marker.ranges.slice(-MAX_MARKER_RANGES);
-  for (let count = ranges.length; count > 1; count -= 1) {
-    const encoded = encodeMarkerRanges(marker.page, ranges.slice(-count));
-    if (encoded.length <= MAX_MARKER_LENGTH) return encoded;
-  }
-  return encodeMarkerRanges(marker.page, ranges.slice(-1));
-}
-
-function parseMarkerParts(value: string | null): unknown[] | null {
-  if (!value || value.length > 8192) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
-    return Array.isArray(parsed) ? parsed : null;
-  } catch {
-    // Ignore a malformed marker and use the live mailbox order.
-    return null;
-  }
-}
-
-function parsePositionAt(parts: unknown[], offset: number): PagePosition | null {
-  const dateMs = parts[offset];
-  const base = parts[offset + 1];
-  if (
-    typeof dateMs !== 'number' ||
-    !Number.isFinite(dateMs) ||
-    typeof base !== 'string' ||
-    base.length === 0 ||
-    base.length > 512
-  ) {
-    return null;
-  }
-  return { dateMs, base };
-}
-
-export function parsePagePosition(value: string | null): PagePosition | null {
-  const parts = parseMarkerParts(value);
-  return parts?.length === 2 ? parsePositionAt(parts, 0) : null;
-}
-
-function parsePageRanges(parts: unknown[]): PageRange[] | null {
-  if (parts.length === 0 || !parts.every(Array.isArray)) return null;
-  const ranges: PageRange[] = [];
-  for (const item of parts) {
-    if (!Array.isArray(item) || item.length !== 4) return null;
-    const first = parsePositionAt(item, 0);
-    const last = parsePositionAt(item, 2);
-    if (!first || !last) return null;
-    ranges.push({ first, last });
-  }
-  return ranges;
-}
-
-export function parsePageMarker(value: string | null): PageMarker | null {
-  const parts = parseMarkerParts(value);
-  if (!parts) return null;
-  if (
-    parts.length >= 2 &&
-    parts.length <= 4 &&
-    typeof parts[0] === 'number' &&
-    Number.isSafeInteger(parts[0]) &&
-    parts[0] > 0 &&
-    Array.isArray(parts[1])
-  ) {
-    if (parts.length >= 3) {
-      if (parts[2] !== 1 || parts[1].length !== 0) return null;
-      let boundary: PagePosition | undefined;
-      if (parts.length === 4) {
-        if (!Array.isArray(parts[3])) return null;
-        const parsed = parsePositionAt(parts[3], 0);
-        if (!parsed) return null;
-        boundary = parsed;
-      }
-      return boundary
-        ? { page: parts[0], ranges: [], live: true, boundary }
-        : { page: parts[0], ranges: [], live: true };
-    }
-    const ranges = parsePageRanges(parts[1]);
-    return ranges && ranges.length > 0
-      ? { page: parts[0], ranges: ranges.slice(-MAX_MARKER_RANGES) }
-      : null;
-  }
-  return null;
-}
-
-function isUnreadCopy(file: MessageCopy): boolean {
-  return file.inNew || !flagsOf(file.name).includes('S');
-}
-
-interface MailboxListing {
-  newNames: string[];
-  curNames: string[];
-  fingerprint: string;
-}
-
-function copyKey(inNew: boolean, name: string): string {
-  return `${inNew ? 'new' : 'cur'}:${name}`;
-}
-
-function mailboxFingerprint(newNames: string[], curNames: string[]): string {
-  return JSON.stringify({ new: [...newNames].sort(), cur: [...curNames].sort() });
-}
-
-async function readMailboxListing(dir: string): Promise<MailboxListing> {
-  const [newNames, curNames] = await Promise.all([
-    retryTransientRead(() => listFileNames(path.join(dir, 'new'))),
-    retryTransientRead(() => listFileNames(path.join(dir, 'cur')))
-  ]);
-  return {
-    newNames,
-    curNames,
-    fingerprint: mailboxFingerprint(newNames, curNames)
-  };
-}
-
-function previousCopies(previous: MailboxIndex | undefined): Map<string, MessageCopy> {
-  const copies = new Map<string, MessageCopy>();
-  if (!previous) return copies;
-  for (const group of previous.groups) {
-    for (const copy of group.copies) {
-      copies.set(copyKey(copy.inNew, copy.name), copy);
-    }
-  }
-  return copies;
-}
-
-async function collectMailboxFiles(
-  dir: string,
-  listing: MailboxListing,
-  previous: MailboxIndex | undefined
-): Promise<MessageCopy[]> {
-  const reused = previousCopies(previous);
-  const copies = new Map<string, MessageCopy>();
-  const sources = [
-    { names: listing.newNames, inNew: true, sub: 'new' },
-    { names: listing.curNames, inNew: false, sub: 'cur' }
-  ];
-  const pendingStats: { name: string; inNew: boolean; sub: string }[] = [];
-
-  for (const source of sources) {
-    for (const name of source.names) {
-      const key = copyKey(source.inNew, name);
-      const existing = reused.get(key);
-      if (existing) {
-        copies.set(key, existing);
-      } else {
-        pendingStats.push({ name, inNew: source.inNew, sub: source.sub });
-      }
-    }
-  }
-
-  await Promise.all(
-    pendingStats.map(async ({ name, inNew, sub }) => {
-      const filePath = path.join(dir, sub, name);
-      try {
-        const stat = await retryTransientRead(() => fs.stat(filePath));
-        copies.set(copyKey(inNew, name), {
-          name,
-          inNew,
-          filePath,
-          mtimeMs: stat.mtimeMs,
-          ctimeMs: stat.ctimeMs,
-          size: stat.size
-        });
-      } catch (err) {
-        if (!isMissingFileError(err)) throw err;
-      }
-    })
-  );
-
-  const files: MessageCopy[] = [];
-  for (const source of sources) {
-    for (const name of source.names) {
-      const copy = copies.get(copyKey(source.inNew, name));
-      if (copy) files.push(copy);
-    }
-  }
-  return files;
-}
-
-function groupSignature(group: MessageGroup): string {
-  return group.copies
-    .map((file) => `${file.name}:${file.size}:${file.mtimeMs}:${file.ctimeMs}`)
-    .sort()
-    .join('|');
-}
-
-async function validateMailboxGroups(
-  groups: IndexedMessageGroup[],
-  invalid: Map<string, string>,
-  unreadOverrides: Map<string, GroupUnreadOverride>,
-  maxBytes: number
-): Promise<void> {
-  let next = 0;
-  const workerCount = Math.min(groups.length, mailConcurrency());
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      const index = next;
-      next += 1;
-      if (index >= groups.length) return;
-      const group = groups[index];
-      if (!group) return;
-      const eligible = group.copies.filter((copy) => copy.size <= maxBytes);
-      let matched: { unread: boolean; dateMs: number } | null = null;
-      let transientFailure = false;
-      for (const copy of eligible) {
-        try {
-          const checked = await retryTransientRead(() =>
-            withMailReadSlot(() => validateMessageCopy(copy.filePath))
-          );
-          if (checked.valid) {
-            matched = { unread: isUnreadCopy(copy), dateMs: checked.dateMs };
-            break;
-          }
-        } catch (err) {
-          if (isTransientFileError(err)) transientFailure = true;
-          // Try another copy with the same base name.
-        }
-      }
-      if (!matched) {
-        if (transientFailure) {
-          invalid.delete(group.base);
-          unreadOverrides.delete(group.base);
-        } else {
-          invalid.set(group.base, group.signature);
-          unreadOverrides.delete(group.base);
-        }
-      } else {
-        group.dateMs = matched.dateMs;
-        invalid.delete(group.base);
-        unreadOverrides.set(group.base, {
-          signature: group.signature,
-          unread: matched.unread,
-          dateMs: matched.dateMs
-        });
-      }
-    }
-  });
-  await Promise.all(workers);
-}
-
-async function readMailboxIndex(
-  dir: string,
-  listing: MailboxListing,
-  validationKey: string,
-  previous: MailboxIndex | undefined,
-  saved: SavedValidation | null = null
-): Promise<MailboxIndex> {
-  const files = await collectMailboxFiles(dir, listing, previous);
-  const groups = new Map<string, MessageGroup>();
-  for (const file of files) {
-    const base = baseName(file.name);
-    const group = groups.get(base);
-    if (group) {
-      group.copies.push(file);
-      if (file.mtimeMs > group.dateMs) group.dateMs = file.mtimeMs;
-    } else {
-      groups.set(base, { base, copies: [file], dateMs: file.mtimeMs });
-    }
-  }
-  const indexedGroups: IndexedMessageGroup[] = [...groups.values()].map((group) => ({
-    ...group,
-    signature: groupSignature(group)
-  }));
-  const invalid = new Map<string, string>();
-  const unreadOverrides = new Map<string, GroupUnreadOverride>();
-  const seed = previous && previous.validationKey === validationKey ? previous : saved;
-  if (seed) {
-    for (const group of indexedGroups) {
-      if (seed.invalid.get(group.base) === group.signature) {
-        invalid.set(group.base, group.signature);
-      }
-      const override = seed.unreadOverrides.get(group.base);
-      if (override?.signature === group.signature) {
-        unreadOverrides.set(group.base, override);
-        group.dateMs = override.dateMs;
-      }
-    }
-  }
-  const pending = indexedGroups.filter((group) =>
-    groupNeedsValidation(invalid, unreadOverrides, group)
-  );
-  await validateMailboxGroups(pending, invalid, unreadOverrides, maxMessageBytes());
-  indexedGroups.sort(compareGroupOrder);
-  const entry: MailboxIndex = {
-    fingerprint: listing.fingerprint,
-    validationKey,
-    groups: indexedGroups,
-    invalid,
-    unreadOverrides
-  };
-  await saveMailboxValidation(dir, entry);
-  return entry;
-}
-
-function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
-  mailboxIndexCache.delete(dir);
-  while (mailboxIndexCache.size >= LIST_CACHE_MAX_ENTRIES) {
-    const oldest = mailboxIndexCache.keys().next().value;
-    if (oldest === undefined) break;
-    mailboxIndexCache.delete(oldest);
-  }
-  mailboxIndexCache.set(dir, entry);
-}
-
-async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
-  const listing = await readMailboxListing(dir);
-  const validationKey = `${PARSER_REVISION}:${maxMessageBytes()}:${maxMimeParts()}`;
-  const cached = mailboxIndexCache.get(dir);
-  if (
-    cached &&
-    cached.fingerprint === listing.fingerprint &&
-    cached.validationKey === validationKey &&
-    !cached.groups.some((group) =>
-      groupNeedsValidation(cached.invalid, cached.unreadOverrides, group)
-    )
-  ) {
-    mailboxIndexCache.delete(dir);
-    mailboxIndexCache.set(dir, cached);
-    return cached;
-  }
-  const saved = cached ? null : await readSavedValidation(dir, validationKey);
-  const entry = await readMailboxIndex(dir, listing, validationKey, cached, saved);
-  storeMailboxIndex(dir, entry);
-  return entry;
-}
-
 export async function listMailboxPage(
   local: string,
   folder: MailFolder,
@@ -1729,7 +1111,7 @@ export async function listMailboxPage(
   const groups = index.groups.filter(
     (group) =>
       group.copies.some((copy) => copy.size <= maxBytes) &&
-      index.invalid.get(group.base) !== group.signature
+      !isGroupInvalid(group, index.validation)
   );
   const requestedKey = parsePagePosition(requestedSnapshot);
   const snapshotKey =
@@ -1848,13 +1230,16 @@ export async function listMailboxPage(
         }
         if (!summary) {
           if (transientFailure) {
-            const override = index.unreadOverrides.get(candidate.base);
+            const saved = index.validation.get(candidate.base);
+            const knownUnread =
+              saved?.signature === candidate.signature && saved.valid
+                ? saved.unread
+                : null;
             const unread =
-              override?.signature === candidate.signature
-                ? override.unread
-                : candidate.copies.some(
-                    (copy) => copy.size <= maxBytes && isUnreadCopy(copy)
-                  );
+              knownUnread ??
+              candidate.copies.some(
+                (copy) => copy.size <= maxBytes && isUnreadCopy(copy)
+              );
             const copy = candidate.copies.find((entry) => entry.size <= maxBytes);
             summary = {
               id: candidate.base,
@@ -1868,20 +1253,21 @@ export async function listMailboxPage(
             };
           } else {
             skippedBases.add(candidate.base);
-            index.invalid.set(candidate.base, candidate.signature);
-            index.unreadOverrides.delete(candidate.base);
+            index.validation.set(candidate.base, {
+              base: candidate.base,
+              signature: candidate.signature,
+              valid: false
+            });
             continue;
           }
         }
         messages.push(summary);
         includedBases.add(candidate.base);
-        index.invalid.delete(candidate.base);
-        const override = index.unreadOverrides.get(candidate.base);
-        if (override?.signature === candidate.signature) {
-          index.unreadOverrides.set(candidate.base, {
-            signature: candidate.signature,
-            unread: summary.unread,
-            dateMs: override.dateMs
+        const validated = index.validation.get(candidate.base);
+        if (validated?.signature === candidate.signature && validated.valid) {
+          index.validation.set(candidate.base, {
+            ...validated,
+            unread: summary.unread
           });
         }
         // Without a validation result the group stays pending so the next load
@@ -1913,7 +1299,7 @@ export async function listMailboxPage(
   let rangeStart = 0;
   let rangeEnd = 0;
   for (const group of visibleGroups) {
-    if (skippedBases.has(group.base) || index.invalid.get(group.base) === group.signature) {
+    if (skippedBases.has(group.base) || isGroupInvalid(group, index.validation)) {
       continue;
     }
     readablePosition += 1;
@@ -1921,9 +1307,9 @@ export async function listMailboxPage(
       if (rangeStart === 0) rangeStart = readablePosition;
       rangeEnd = readablePosition;
     }
-    const override = index.unreadOverrides.get(group.base);
-    if (override?.signature === group.signature) {
-      if (override.unread) totalUnread += 1;
+    const saved = index.validation.get(group.base);
+    if (saved?.signature === group.signature && saved.valid) {
+      if (saved.unread) totalUnread += 1;
     } else if (group.copies.some((copy) => copy.size <= maxBytes && isUnreadCopy(copy))) {
       totalUnread += 1;
     }

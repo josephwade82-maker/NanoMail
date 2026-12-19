@@ -1,14 +1,19 @@
 import { json } from '@sveltejs/kit';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import { maildirRoot } from '#lib/server/config';
+import { maildirRoot, rspamdUrl, smtpHost, smtpPort } from '#lib/server/config';
 import type { RequestHandler } from './$types';
 
 const TIMEOUT_MS = 2500;
 
-function tcpCheck(port: number, payload: string | undefined, done: (data: string) => boolean): Promise<string> {
+function tcpCheck(
+  host: string,
+  port: number,
+  payload: string | undefined,
+  done: (data: string) => boolean
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const socket = net.createConnection({ host, port });
     let data = '';
     let finished = false;
     const finish = (err?: Error) => {
@@ -63,7 +68,7 @@ async function checkMaildir(): Promise<string | null> {
 
 async function checkRedis(): Promise<string | null> {
   try {
-    const reply = await tcpCheck(6379, '*1\r\n$4\r\nPING\r\n', (data) => data.includes('\n'));
+    const reply = await tcpCheck('127.0.0.1', 6379, '*1\r\n$4\r\nPING\r\n', (data) => data.includes('\n'));
     if (!reply.startsWith('+PONG')) return `unexpected reply: ${reply.trim().slice(0, 60)}`;
     return null;
   } catch (err) {
@@ -73,7 +78,7 @@ async function checkRedis(): Promise<string | null> {
 
 async function checkRspamd(): Promise<string | null> {
   try {
-    const res = await fetch('http://127.0.0.1:11334/ping', {
+    const res = await fetch(`${rspamdUrl()}/ping`, {
       signal: AbortSignal.timeout(TIMEOUT_MS)
     });
     const text = (await res.text()).trim();
@@ -88,7 +93,7 @@ async function checkRspamd(): Promise<string | null> {
 
 async function checkSmtpd(): Promise<string | null> {
   try {
-    const banner = await tcpCheck(10025, undefined, (data) => data.includes('\n'));
+    const banner = await tcpCheck(smtpHost(), smtpPort(), undefined, (data) => data.includes('\n'));
     if (!/^220[ -]/.test(banner)) return `unexpected banner: ${banner.trim().slice(0, 60)}`;
     return null;
   } catch (err) {

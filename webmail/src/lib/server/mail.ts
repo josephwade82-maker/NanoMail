@@ -1329,6 +1329,8 @@ async function readCachedSummary(
   }
 }
 
+export const MAX_MARKER_RANGES = 8;
+export const MAX_MARKER_LENGTH = 2048;
 
 export function parsePageParam(value: string | null): number {
   if (!value || !/^[1-9]\d*$/.test(value)) return 1;
@@ -1349,6 +1351,8 @@ export interface PageRange {
 export interface PageMarker {
   page: number;
   ranges: PageRange[];
+  live?: boolean;
+  boundary?: PagePosition;
 }
 
 export function compareGroupOrder(a: PagePosition, b: PagePosition): number {
@@ -1378,18 +1382,19 @@ function encodeMarkerRanges(page: number, ranges: PageRange[]): string {
 }
 
 export function encodePageMarker(marker: PageMarker): string {
-  return Buffer.from(
-    JSON.stringify([
-      marker.page,
-      marker.ranges.map((range) => [
-        range.first.dateMs,
-        range.first.base,
-        range.last.dateMs,
-        range.last.base
-      ])
-    ]),
-    'utf8'
-  ).toString('base64url');
+  if (marker.live) {
+    const payload: unknown[] = [marker.page, [], 1];
+    if (marker.boundary) {
+      payload.push([marker.boundary.dateMs, marker.boundary.base]);
+    }
+    return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  }
+  const ranges = marker.ranges.slice(-MAX_MARKER_RANGES);
+  for (let count = ranges.length; count > 1; count -= 1) {
+    const encoded = encodeMarkerRanges(marker.page, ranges.slice(-count));
+    if (encoded.length <= MAX_MARKER_LENGTH) return encoded;
+  }
+  return encodeMarkerRanges(marker.page, ranges.slice(-1));
 }
 
 function parseMarkerParts(value: string | null): unknown[] | null {
@@ -1438,20 +1443,35 @@ function parsePageRanges(parts: unknown[]): PageRange[] | null {
 
 export function parsePageMarker(value: string | null): PageMarker | null {
   const parts = parseMarkerParts(value);
+  if (!parts) return null;
   if (
-    !parts ||
-    parts.length !== 2 ||
-    typeof parts[0] !== 'number' ||
-    !Number.isSafeInteger(parts[0]) ||
-    parts[0] <= 0 ||
-    !Array.isArray(parts[1])
+    parts.length >= 2 &&
+    parts.length <= 4 &&
+    typeof parts[0] === 'number' &&
+    Number.isSafeInteger(parts[0]) &&
+    parts[0] > 0 &&
+    Array.isArray(parts[1])
   ) {
-    return null;
+    if (parts.length >= 3) {
+      if (parts[2] !== 1 || parts[1].length !== 0) return null;
+      let boundary: PagePosition | undefined;
+      if (parts.length === 4) {
+        if (!Array.isArray(parts[3])) return null;
+        const parsed = parsePositionAt(parts[3], 0);
+        if (!parsed) return null;
+        boundary = parsed;
+      }
+      return boundary
+        ? { page: parts[0], ranges: [], live: true, boundary }
+        : { page: parts[0], ranges: [], live: true };
+    }
+    const ranges = parsePageRanges(parts[1]);
+    return ranges && ranges.length > 0
+      ? { page: parts[0], ranges: ranges.slice(-MAX_MARKER_RANGES) }
+      : null;
   }
-  const ranges = parsePageRanges(parts[1]);
-  return ranges && ranges.length > 0 ? { page: parts[0], ranges } : null;
+  return null;
 }
-
 
 function isUnreadCopy(file: MessageCopy): boolean {
   return file.inNew || !flagsOf(file.name).includes('S');
@@ -1733,22 +1753,38 @@ export async function listMailboxPage(
   const newerStack = newerMarker?.ranges ?? null;
   const newerRange = newerStack?.[newerStack.length - 1] ?? null;
   const newerKey = newerRange ? null : parsePagePosition(requestedNewerThan);
-  const hasMarker = olderKey !== null || newerKey !== null || newerRange !== null;
+  const liveMarker = newerMarker?.live
+    ? newerMarker
+    : olderMarker?.live
+      ? olderMarker
+      : null;
+  const hasMarker =
+    liveMarker !== null || olderKey !== null || newerKey !== null || newerRange !== null;
   const requested =
     Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const page = hasMarker ? requested : Math.min(requested, knownTotalPages);
-  const candidates = hasMarker
-    ? visibleGroups.filter((group) => {
-        if (olderKey && compareGroupOrder(olderKey, group) >= 0) return false;
-        if (newerRange) {
-          return (
-            compareGroupOrder(newerRange.first, group) <= 0 &&
-            compareGroupOrder(group, newerRange.last) <= 0
-          );
-        }
-        return !newerKey || compareGroupOrder(newerKey, group) > 0;
-      })
-    : visibleGroups;
+  let candidates: IndexedMessageGroup[];
+  if (liveMarker) {
+    const start = (liveMarker.page - 1) * LIST_LIMIT;
+    candidates = visibleGroups.slice(start, start + LIST_LIMIT);
+    if (liveMarker.boundary) {
+      const boundary = liveMarker.boundary;
+      candidates = candidates.filter((group) => compareGroupOrder(boundary, group) > 0);
+    }
+  } else if (hasMarker) {
+    candidates = visibleGroups.filter((group) => {
+      if (olderKey && compareGroupOrder(olderKey, group) >= 0) return false;
+      if (newerRange) {
+        return (
+          compareGroupOrder(newerRange.first, group) <= 0 &&
+          compareGroupOrder(group, newerRange.last) <= 0
+        );
+      }
+      return !newerKey || compareGroupOrder(newerKey, group) > 0;
+    });
+  } else {
+    candidates = visibleGroups;
+  }
   let next = 0;
   if (newerKey && !olderKey) {
     next = Math.max(0, candidates.length - LIST_LIMIT);
@@ -1894,7 +1930,13 @@ export async function listMailboxPage(
   }
   const total = readablePosition;
   const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
-  const markerPage = olderMarker ? olderMarker.page : newerMarker ? newerMarker.page : null;
+  const markerPage = liveMarker
+    ? liveMarker.page
+    : olderMarker
+      ? olderMarker.page
+      : newerMarker
+        ? newerMarker.page
+        : null;
   const responsePage =
     markerPage !== null ? markerPage : hasMarker ? Math.min(page, totalPages) : page;
   const orderByBase = new Map(groups.map((group, index) => [group.base, index]));
@@ -1925,9 +1967,16 @@ export async function listMailboxPage(
     newerMarker:
       newerRanges && newerRanges.length > 0
         ? encodePageMarker({ page: Math.max(1, responsePage - 1), ranges: newerRanges })
-        : firstIncluded
-          ? encodePagePosition(firstIncluded)
-          : null,
+        : (liveMarker || newerRanges !== null) && responsePage > 1
+          ? encodePageMarker({
+              page: responsePage - 1,
+              ranges: [],
+              live: true,
+              ...(currentRange ? { boundary: currentRange.first } : {})
+            })
+          : firstIncluded && !liveMarker
+            ? encodePagePosition(firstIncluded)
+            : null,
     rangeStart,
     rangeEnd
   };

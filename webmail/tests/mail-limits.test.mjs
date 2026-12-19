@@ -137,24 +137,29 @@ async function writeNumberedMessages({
     { length: total },
     (_, index) => `${prefix}-${String(index).padStart(3, '0')}`
   );
-  await Promise.all(
-    ids.map(async (id, index) => {
-      const stamp = new Date(baseTime + index * 60000);
-      const dirSub = sub(id, index);
-      const name = fileName(id, index);
-      await writeMessage(
-        name,
-        simpleMessage({
-          subject: `${label} ${index}`,
-          body: `Body for ${label} ${index}`,
-          date: stamp.toUTCString()
-        }),
-        dirSub,
-        folder
-      );
-      await fs.utimes(path.join(root, LOCAL, folder, dirSub, name), stamp, stamp);
-    })
-  );
+  const batchSize = 128;
+  for (let offset = 0; offset < ids.length; offset += batchSize) {
+    const batch = ids.slice(offset, offset + batchSize);
+    await Promise.all(
+      batch.map(async (id, batchIndex) => {
+        const index = offset + batchIndex;
+        const stamp = new Date(baseTime + index * 60000);
+        const dirSub = sub(id, index);
+        const name = fileName(id, index);
+        await writeMessage(
+          name,
+          simpleMessage({
+            subject: `${label} ${index}`,
+            body: `Body for ${label} ${index}`,
+            date: stamp.toUTCString()
+          }),
+          dirSub,
+          folder
+        );
+        await fs.utimes(path.join(root, LOCAL, folder, dirSub, name), stamp, stamp);
+      })
+    );
+  }
   return ids;
 }
 
@@ -1390,6 +1395,264 @@ test('page markers keep later pages stable after an earlier junk message is move
     [ids[1], ids[0]]
   );
   assert.equal(page2.messages.some((entry) => entry.id === movedId), false);
+});
+
+test('deep page navigation keeps markers bounded and bounds exact', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 3600;
+  const pageSize = 300;
+  const pageCount = total / pageSize;
+  const baseTime = Date.UTC(2026, 9, 20, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'deep-pages',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.ok(first.snapshot);
+  const forward = [first];
+  for (let page = 2; page <= pageCount; page += 1) {
+    const previous = forward[forward.length - 1];
+    assert.ok(previous.olderMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(previous.olderMarker)}`
+      )
+    });
+    forward.push(loaded);
+  }
+
+  for (let index = 0; index < forward.length; index += 1) {
+    const page = forward[index];
+    const pageNumber = index + 1;
+    assert.equal(page.page, pageNumber);
+    assert.equal(page.total, total);
+    assert.equal(page.totalPages, pageCount);
+    assert.equal(page.messages.length, pageSize);
+    assert.equal(page.messages[0].id, ids[total - index * pageSize - 1]);
+    assert.equal(page.messages[pageSize - 1].id, ids[total - (index + 1) * pageSize]);
+    assert.equal(page.rangeStart, index * pageSize + 1);
+    assert.equal(page.rangeEnd, (index + 1) * pageSize);
+    assert.ok(page.olderMarker);
+    assert.ok(page.olderMarker.length < 2048);
+    if (pageNumber > 1) {
+      assert.ok(page.newerMarker);
+      assert.ok(page.newerMarker.length < 2048);
+    }
+  }
+
+  const backward = [forward[forward.length - 1]];
+  for (let page = pageCount - 1; page >= 1; page -= 1) {
+    const current = backward[backward.length - 1];
+    assert.ok(current.newerMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&newerThan=${encodeURIComponent(current.newerMarker)}`
+      )
+    });
+    backward.push(loaded);
+  }
+  backward.reverse();
+  for (let index = 0; index < backward.length; index += 1) {
+    const page = backward[index];
+    assert.equal(page.page, index + 1);
+    assert.equal(page.messages.length, pageSize);
+    assert.deepEqual(
+      page.messages.map((entry) => entry.id),
+      forward[index].messages.map((entry) => entry.id)
+    );
+    assert.equal(page.rangeStart, forward[index].rangeStart);
+    assert.equal(page.rangeEnd, forward[index].rangeEnd);
+    if (page.newerMarker) assert.ok(page.newerMarker.length < 2048);
+  }
+});
+
+test('long page marker chains use bounded page limits and fall back safely', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 9, 21, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'marker-limit',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.ok(first.snapshot);
+  assert.ok(first.olderMarker);
+  const decoded = JSON.parse(Buffer.from(first.olderMarker, 'base64url').toString('utf8'));
+  const longRanges = Array.from({ length: 20 }, () => decoded[1][0]);
+  const longMarker = Buffer.from(JSON.stringify([2, longRanges]), 'utf8').toString(
+    'base64url'
+  );
+
+  const page2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=99&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(longMarker)}`
+    )
+  });
+  assert.equal(page2.total, total);
+  assert.equal(page2.totalPages, 3);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.messages.length, 300);
+  assert.equal(page2.messages[0].id, ids[349]);
+  assert.equal(page2.messages[299].id, ids[50]);
+  assert.equal(page2.rangeStart, 301);
+  assert.equal(page2.rangeEnd, 600);
+  assert.ok(page2.olderMarker);
+  assert.ok(page2.olderMarker.length < 2048);
+  const nextRanges = JSON.parse(
+    Buffer.from(page2.olderMarker, 'base64url').toString('utf8')
+  )[1];
+  assert.ok(nextRanges.length <= 8);
+
+  const page3 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=3&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(page2.olderMarker)}`
+    )
+  });
+  assert.equal(page3.page, 3);
+  assert.equal(page3.messages.length, 50);
+  assert.equal(page3.messages[0].id, ids[49]);
+  assert.equal(page3.messages[49].id, ids[0]);
+  assert.equal(page3.rangeStart, 601);
+  assert.equal(page3.rangeEnd, 650);
+  assert.ok(page3.olderMarker);
+  assert.ok(page3.olderMarker.length < 2048);
+
+  const fallback = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=3&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${'A'.repeat(9000)}`
+    )
+  });
+  assert.equal(fallback.total, total);
+  assert.equal(fallback.totalPages, 3);
+  assert.equal(fallback.page, 3);
+  assert.equal(fallback.messages.length, 50);
+  assert.equal(fallback.messages[0].id, ids[49]);
+  assert.equal(fallback.rangeStart, 601);
+  assert.equal(fallback.rangeEnd, 650);
+
+  const oldMarker = Buffer.from(JSON.stringify(longRanges), 'utf8').toString('base64url');
+  const oldFallback = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(oldMarker)}`
+    )
+  });
+  assert.equal(oldFallback.total, total);
+  assert.equal(oldFallback.totalPages, 3);
+  assert.equal(oldFallback.page, 2);
+  assert.equal(oldFallback.messages.length, 300);
+  assert.equal(oldFallback.messages[0].id, ids[349]);
+  assert.equal(oldFallback.messages[299].id, ids[50]);
+  assert.equal(oldFallback.rangeStart, 301);
+  assert.equal(oldFallback.rangeEnd, 600);
+});
+
+test('deep backward navigation past the marker cap keeps safe bounds after a middle-page delete', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 4500;
+  const pageSize = 300;
+  const pageCount = total / pageSize;
+  const baseTime = Date.UTC(2026, 9, 22, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'deep-delete',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.ok(first.snapshot);
+  const forward = [first];
+  for (let page = 2; page <= pageCount; page += 1) {
+    const previous = forward[forward.length - 1];
+    assert.ok(previous.olderMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(previous.olderMarker)}`
+      )
+    });
+    forward.push(loaded);
+  }
+
+  const deletedId = ids[total - 6 * pageSize + 150];
+  await fs.rm(path.join(root, LOCAL, 'cur', `${deletedId}:2,S`));
+
+  const page15 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=15&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(forward[13].olderMarker)}`
+    )
+  });
+  assert.equal(page15.page, pageCount);
+
+  const backward = [page15];
+  for (let page = pageCount - 1; page >= 1; page -= 1) {
+    const current = backward[backward.length - 1];
+    assert.ok(current.newerMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&newerThan=${encodeURIComponent(current.newerMarker)}`
+      )
+    });
+    backward.push(loaded);
+  }
+  backward.reverse();
+
+  assert.equal(backward.length, pageCount);
+  const seen = new Set();
+  for (let index = 0; index < backward.length; index += 1) {
+    const page = backward[index];
+    const pageNumber = index + 1;
+    assert.equal(page.page, pageNumber);
+    assert.equal(page.total, total - 1);
+    assert.equal(page.totalPages, pageCount);
+    const startIndex = total - pageNumber * pageSize;
+    const endIndex = total - (pageNumber - 1) * pageSize - 1;
+    const expectedIds = [];
+    for (let idIndex = endIndex; idIndex >= startIndex; idIndex -= 1) {
+      if (ids[idIndex] !== deletedId) expectedIds.push(ids[idIndex]);
+    }
+    assert.deepEqual(
+      page.messages.map((entry) => entry.id),
+      expectedIds
+    );
+    const rangeStart =
+      pageNumber <= 5
+        ? (pageNumber - 1) * pageSize + 1
+        : pageNumber === 6
+          ? 5 * pageSize + 1
+          : (pageNumber - 1) * pageSize;
+    const rangeEnd =
+      pageNumber <= 5
+        ? pageNumber * pageSize
+        : pageNumber === 6
+          ? rangeStart + expectedIds.length - 1
+          : pageNumber * pageSize - 1;
+    assert.equal(page.rangeStart, rangeStart);
+    assert.equal(page.rangeEnd, rangeEnd);
+    assert.equal(page.messages.length, rangeEnd - rangeStart + 1);
+    for (const entry of page.messages) {
+      assert.equal(seen.has(entry.id), false);
+      seen.add(entry.id);
+    }
+  }
+  assert.equal(seen.size, total - 1);
+  assert.equal(seen.has(deletedId), false);
 });
 
 test('mailbox index refreshes by filename changes without a full scan or stat pass', async () => {

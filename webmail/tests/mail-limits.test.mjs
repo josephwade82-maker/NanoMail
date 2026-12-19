@@ -1655,6 +1655,126 @@ test('deep backward navigation past the marker cap keeps safe bounds after a mid
   assert.equal(seen.has(deletedId), false);
 });
 
+test('delete beyond the marker cap keeps backward and forward bounds exact', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 4500;
+  const pageSize = 300;
+  const pageCount = total / pageSize;
+  const baseTime = Date.UTC(2026, 9, 23, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'deep-forward',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.ok(first.snapshot);
+  const forward = [first];
+  for (let page = 2; page <= pageCount; page += 1) {
+    const previous = forward[forward.length - 1];
+    assert.ok(previous.olderMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(previous.olderMarker)}`
+      )
+    });
+    forward.push(loaded);
+  }
+
+  const deletedId = ids[total - 6 * pageSize + 150];
+  await fs.rm(path.join(root, LOCAL, 'cur', `${deletedId}:2,S`));
+
+  const reloadedLast = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=15&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(forward[13].olderMarker)}`
+    )
+  });
+  assert.equal(reloadedLast.page, pageCount);
+
+  function expectedPage(pageNumber) {
+    const startIndex = total - pageNumber * pageSize;
+    const endIndex = total - (pageNumber - 1) * pageSize - 1;
+    const expectedIds = [];
+    for (let idIndex = endIndex; idIndex >= startIndex; idIndex -= 1) {
+      if (ids[idIndex] !== deletedId) expectedIds.push(ids[idIndex]);
+    }
+    const rangeStart =
+      pageNumber <= 5
+        ? (pageNumber - 1) * pageSize + 1
+        : pageNumber === 6
+          ? 5 * pageSize + 1
+          : (pageNumber - 1) * pageSize;
+    const rangeEnd =
+      pageNumber <= 5
+        ? pageNumber * pageSize
+        : pageNumber === 6
+          ? rangeStart + expectedIds.length - 1
+          : pageNumber * pageSize - 1;
+    return { expectedIds, rangeStart, rangeEnd };
+  }
+
+  const backward = [reloadedLast];
+  for (let page = pageCount - 1; page >= 1; page -= 1) {
+    const current = backward[backward.length - 1];
+    assert.ok(current.newerMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&newerThan=${encodeURIComponent(current.newerMarker)}`
+      )
+    });
+    backward.push(loaded);
+  }
+  backward.reverse();
+  for (let index = 0; index < backward.length; index += 1) {
+    const page = backward[index];
+    const pageNumber = index + 1;
+    const { expectedIds, rangeStart, rangeEnd } = expectedPage(pageNumber);
+    assert.equal(page.page, pageNumber);
+    assert.equal(page.total, total - 1);
+    assert.equal(page.totalPages, pageCount);
+    assert.deepEqual(
+      page.messages.map((entry) => entry.id),
+      expectedIds
+    );
+    assert.equal(page.rangeStart, rangeStart);
+    assert.equal(page.rangeEnd, rangeEnd);
+    assert.equal(page.messages.length, rangeEnd - rangeStart + 1);
+  }
+
+  const forwardAfter = [backward[0]];
+  for (let page = 2; page <= pageCount; page += 1) {
+    const previous = forwardAfter[forwardAfter.length - 1];
+    assert.ok(previous.olderMarker);
+    const loaded = await inboxRoute.load({
+      locals: { user: { local: LOCAL } },
+      url: new URL(
+        `http://localhost/inbox?page=${page}&snapshot=${encodeURIComponent(first.snapshot)}&olderThan=${encodeURIComponent(previous.olderMarker)}`
+      )
+    });
+    forwardAfter.push(loaded);
+  }
+  for (let index = 0; index < forwardAfter.length; index += 1) {
+    const page = forwardAfter[index];
+    const pageNumber = index + 1;
+    const { expectedIds, rangeStart, rangeEnd } = expectedPage(pageNumber);
+    assert.equal(page.page, pageNumber);
+    assert.equal(page.total, total - 1);
+    assert.equal(page.totalPages, pageCount);
+    assert.deepEqual(
+      page.messages.map((entry) => entry.id),
+      expectedIds
+    );
+    assert.equal(page.rangeStart, rangeStart);
+    assert.equal(page.rangeEnd, rangeEnd);
+    assert.equal(page.messages.length, rangeEnd - rangeStart + 1);
+  }
+});
+
 test('mailbox index refreshes by filename changes without a full scan or stat pass', async () => {
   setLimits({ messageSize: '64K' });
   const total = 301;

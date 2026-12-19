@@ -19,7 +19,8 @@ import {
   encodePageMarker,
   encodePagePosition,
   parsePageMarker,
-  parsePagePosition
+  parsePagePosition,
+  type PageMarker
 } from './mail-paging';
 import {
   baseName,
@@ -1140,6 +1141,20 @@ export async function listMailboxPage(
     : olderMarker?.live
       ? olderMarker
       : null;
+  const ceilingMarker = liveMarker
+    ? liveMarker
+    : olderMarker?.ceiling
+      ? olderMarker
+      : newerMarker?.ceiling
+        ? newerMarker
+        : null;
+  const activeCeiling =
+    ceilingMarker?.ceiling &&
+    ceilingMarker.ceilingPage !== undefined &&
+    ceilingMarker.page <= ceilingMarker.ceilingPage
+      ? ceilingMarker.ceiling
+      : undefined;
+  const activeCeilingPage = activeCeiling ? ceilingMarker?.ceilingPage : undefined;
   const hasMarker =
     liveMarker !== null || olderKey !== null || newerKey !== null || newerRange !== null;
   const requested =
@@ -1155,6 +1170,12 @@ export async function listMailboxPage(
     }
   } else if (hasMarker) {
     candidates = visibleGroups.filter((group) => {
+      if (
+        activeCeiling &&
+        compareGroupOrder(activeCeiling, group) <= 0
+      ) {
+        return false;
+      }
       if (olderKey && compareGroupOrder(olderKey, group) >= 0) return false;
       if (newerRange) {
         return (
@@ -1339,6 +1360,14 @@ export async function listMailboxPage(
         : [currentRange]
     : null;
   const newerRanges = olderStack ?? newerStack?.slice(0, -1) ?? null;
+  function ceilingForTarget(targetPage: number): Pick<PageMarker, 'ceiling' | 'ceilingPage'> {
+    if (!activeCeiling || activeCeilingPage === undefined || targetPage > activeCeilingPage) {
+      return {};
+    }
+    return { ceiling: activeCeiling, ceilingPage: activeCeilingPage };
+  }
+  const olderTarget = responsePage + 1;
+  const newerTarget = Math.max(1, responsePage - 1);
   return {
     messages,
     total,
@@ -1348,17 +1377,30 @@ export async function listMailboxPage(
     totalPages,
     snapshot,
     olderMarker: olderRanges
-      ? encodePageMarker({ page: responsePage + 1, ranges: olderRanges })
+      ? encodePageMarker({
+          page: olderTarget,
+          ranges: olderRanges,
+          ...ceilingForTarget(olderTarget)
+        })
       : null,
     newerMarker:
       newerRanges && newerRanges.length > 0
-        ? encodePageMarker({ page: Math.max(1, responsePage - 1), ranges: newerRanges })
+        ? encodePageMarker({
+            page: newerTarget,
+            ranges: newerRanges,
+            ...ceilingForTarget(newerTarget)
+          })
         : (liveMarker || newerRanges !== null) && responsePage > 1
           ? encodePageMarker({
-              page: responsePage - 1,
+              page: newerTarget,
               ranges: [],
               live: true,
-              ...(currentRange ? { boundary: currentRange.first } : {})
+              ...(currentRange ? { boundary: currentRange.first } : {}),
+              ...(activeCeiling && activeCeilingPage !== undefined
+                ? ceilingForTarget(newerTarget)
+                : currentRange
+                  ? { ceiling: currentRange.first, ceilingPage: newerTarget }
+                  : {})
             })
           : firstIncluded && !liveMarker
             ? encodePagePosition(firstIncluded)

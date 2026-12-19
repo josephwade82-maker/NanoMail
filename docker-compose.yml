@@ -88,7 +88,7 @@ services:
       - rspamdmaps:/var/lib/rspamd-maps
 
   cloudflared:
-    image: ${NANOMAIL_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    image: ${NANOMAIL_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.12.2}
     container_name: ${NANOMAIL_CLOUDFLARED_CONTAINER_NAME:-nanomail-cloudflared}
     restart: unless-stopped
     profiles:

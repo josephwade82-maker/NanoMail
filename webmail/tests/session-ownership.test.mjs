@@ -192,6 +192,13 @@ test('active sessions are rejected when the owner map is missing', async () => {
   assert.equal(user, null);
 });
 
+test('session cookie options set Secure only for an HTTPS ORIGIN', () => {
+  env.ORIGIN = 'https://webmail.example.com';
+  assert.equal(sessionModule.sessionCookieOptions().secure, true);
+  env.ORIGIN = 'http://localhost:3000';
+  assert.equal(sessionModule.sessionCookieOptions().secure, false);
+});
+
 test('OAuth callback stores the Forgejo user ID in the session after login and email changes', async () => {
   await setOwners({ 7: 'alice' });
   const { setCookies, redirect } = await runCallback({

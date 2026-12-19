@@ -12,7 +12,7 @@ import { chromium } from 'playwright';
 
 const WEBMAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const VITE_BIN = path.join(WEBMAIL_ROOT, 'node_modules/vite/bin/vite.js');
-const SESSION_SECRET = 'browser-test-session-secret';
+const SESSION_SECRET = 'browser-test-session-secret-0123456789';
 const MESSAGE_ID = 'browser-remote-image-test';
 const PIXEL = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
 

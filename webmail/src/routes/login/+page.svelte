@@ -52,7 +52,7 @@
       {/if}
 
       {#if data.oauthReady}
-        <a class="btn btn-primary btn-block btn-large" href="/auth/login">Sign in with Forgejo</a>
+        <a class="btn btn-primary btn-block btn-large" href="/auth/login" data-sveltekit-reload>Sign in with Forgejo</a>
       {:else}
         <div class="alert alert-warn">
           Sign-in is not available yet. Ask your mail administrator to finish setting up Forgejo sign-in.

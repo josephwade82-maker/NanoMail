@@ -625,7 +625,7 @@ npm install
 npm run dev
 ```
 
-The browser test loads the message viewer with a local tracking server and checks that remote images stay blocked until **Show remote images** is clicked. Install Chromium once, then run it:
+The browser tests build the webmail first and cover the production login page, OAuth redirect flow, inbox, compose form, sender lists, and mobile layout. The message viewer test also loads a local tracking server and checks that remote images stay blocked until **Show remote images** is clicked. Install Chromium once, then run them:
 
 ```bash
 cd webmail

@@ -13,5 +13,5 @@ export const GET: RequestHandler = ({ cookies }) => {
   cookies.set('oauth_state', state, sessionCookieOptions(600));
   cookies.set('oauth_verifier', verifier, sessionCookieOptions(600));
 
-  redirect(302, authorizeUrl(state, pkceChallenge(verifier)));
+  redirect(302, authorizeUrl(state, pkceChallenge(verifier)), { external: true });
 };

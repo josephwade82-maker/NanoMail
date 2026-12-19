@@ -1591,6 +1591,305 @@ test('large multipart messages on unopened pages scan boundaries in chunks', asy
   assert.equal(page2.messages.some((entry) => entry.id === 'large-invalid-multipart'), false);
 });
 
+test('mailbox validation and full parsing agree on multipart messages', async () => {
+  setLimits({ messageSize: '256K', parts: '4', attachmentSize: '64K' });
+  const curDir = path.join(root, LOCAL, 'cur');
+  const baseTime = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const minute = 60000;
+  function nestedMessage(innerCount, outerBoundary = 'agree-nested-outer', innerBoundary = 'agree-nested-inner') {
+    const innerLines = [];
+    for (let index = 0; index < innerCount; index += 1) {
+      innerLines.push(`--${innerBoundary}`, ...textPart(`inner ${index}`).headers, '', `inner ${index}`);
+    }
+    innerLines.push(`--${innerBoundary}--`, '');
+    return multipartMessage(
+      [
+        {
+          headers: [`Content-Type: multipart/mixed; boundary="${innerBoundary}"`],
+          body: innerLines.join('\r\n')
+        },
+        textPart('outer tail')
+      ],
+      outerBoundary
+    );
+  }
+
+  const nearBoundary = 'agree-near';
+  const unterminated = multipartMessage(
+    [textPart('first'), textPart('second')],
+    'agree-unterminated'
+  ).replace(/\r\n--agree-unterminated--\r\n?$/, '');
+  const outerClose = 'agree-outer-close';
+  const innerClose = 'agree-inner-open';
+  const outerCloseMessage = [
+    'From: Alice <alice@example.com>',
+    'To: Bob <bob@example.com>',
+    'Subject: Agreement outer close',
+    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
+    'Message-ID: <agree-outer-close@example.com>',
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${outerClose}"`,
+    '',
+    `--${outerClose}`,
+    `Content-Type: multipart/mixed; boundary="${innerClose}"`,
+    '',
+    `--${innerClose}`,
+    ...textPart('inner before outer close').headers,
+    '',
+    'inner closes with outer boundary',
+    `--${outerClose}`,
+    ...textPart('outer tail').headers,
+    '',
+    'outer tail',
+    `--${outerClose}--`,
+    ''
+  ].join('\r\n');
+  const hugeHeaderLines = [
+    'From: Alice <alice@example.com>',
+    'To: Bob <bob@example.com>',
+    'Subject: Agreement huge header',
+    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
+    'Message-ID: <agree-huge-header@example.com>',
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8'
+  ];
+  for (let index = 0; index < 500; index += 1) {
+    hugeHeaderLines.push(`X-Agreement-${index}: ${'h'.repeat(80)}`);
+  }
+  hugeHeaderLines.push('', 'Body');
+
+  const cases = [
+    {
+      id: 'agree-flat-valid',
+      raw: multipartMessage([
+        textPart('one'),
+        textPart('two'),
+        textPart('three'),
+        textPart('four')
+      ]),
+      valid: true
+    },
+    {
+      id: 'agree-flat-too-many',
+      raw: multipartMessage([
+        textPart('one'),
+        textPart('two'),
+        textPart('three'),
+        textPart('four'),
+        textPart('five')
+      ]),
+      valid: false,
+      code: 'too_many_parts'
+    },
+    { id: 'agree-nested-valid', raw: nestedMessage(2), valid: true },
+    {
+      id: 'agree-nested-too-many',
+      raw: nestedMessage(3),
+      valid: false,
+      code: 'too_many_parts'
+    },
+    { id: 'agree-unterminated-valid', raw: unterminated, valid: true },
+    {
+      id: 'agree-near-boundary-valid',
+      raw: multipartMessage(
+        [
+          textPart(
+            [`--${nearBoundary}-extra`, `--${nearBoundary}--not-close`, 'plain body'].join('\r\n')
+          ),
+          textPart('tail')
+        ],
+        nearBoundary
+      ),
+      valid: true
+    },
+    { id: 'agree-outer-close-in-nested', raw: outerCloseMessage, valid: true },
+    {
+      id: 'agree-huge-header-invalid',
+      raw: hugeHeaderLines.join('\r\n'),
+      valid: false,
+      code: 'message_too_large'
+    },
+    {
+      id: 'agree-long-line-invalid',
+      raw: multipartMessage([textPart('x'.repeat(96 * 1024))], 'agree-long-line'),
+      valid: false,
+      code: 'message_too_large'
+    }
+  ];
+
+  await Promise.all(
+    cases.map(async ({ id, raw }, index) => {
+      const name = `${id}:2,S`;
+      await writeMessage(name, raw, 'cur');
+      const stamp = new Date(baseTime + index * minute);
+      await fs.utimes(path.join(curDir, name), stamp, stamp);
+    })
+  );
+
+  const listed = await mail.listMessages(LOCAL, 'inbox');
+  const listedIds = new Set(listed.map((entry) => entry.id));
+  const opened = new Map();
+  for (const fixture of cases) {
+    let parsed = null;
+    let parseError = null;
+    try {
+      parsed = await mail.getMessage(LOCAL, 'inbox', fixture.id);
+    } catch (err) {
+      parseError = err;
+    }
+    opened.set(fixture.id, { parsed, parseError });
+
+    assert.equal(
+      listedIds.has(fixture.id),
+      fixture.valid,
+      `${fixture.id}: list validation result should match the fixture`
+    );
+    assert.equal(
+      Boolean(parsed),
+      fixture.valid,
+      `${fixture.id}: full parsing should accept and reject the same messages as list validation`
+    );
+    if (fixture.valid) {
+      assert.equal(parseError, null, `${fixture.id}: valid message should open`);
+    } else {
+      assert.ok(
+        parseError instanceof mail.MailLimitError,
+        `${fixture.id}: rejected message should throw MailLimitError`
+      );
+      assert.equal(parseError.code, fixture.code);
+    }
+  }
+
+  assert.match(opened.get('agree-nested-valid').parsed.textBody, /inner 0/);
+  assert.match(opened.get('agree-near-boundary-valid').parsed.textBody, /--agree-near-extra/);
+  const outerCloseParsed = opened.get('agree-outer-close-in-nested').parsed;
+  assert.match(outerCloseParsed.textBody, /inner closes with outer boundary/);
+});
+
+test('mailbox validation skips huge header blocks without reading them in full', async () => {
+  setLimits({ messageSize: '64K' });
+  const curDir = path.join(root, LOCAL, 'cur');
+  const headerLines = [
+    'From: Alice <alice@example.com>',
+    'To: Bob <bob@example.com>',
+    'Subject: Huge header block',
+    'Date: Tue, 01 Dec 2026 10:00:00 +0000',
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8'
+  ];
+  for (let index = 0; index < 500; index += 1) {
+    headerLines.push(`X-Padding-${index}: ${'p'.repeat(80)}`);
+  }
+  headerLines.push('', 'Body after a huge header block');
+
+  const hugeName = 'huge-header:2,S';
+  const hugeTime = new Date(Date.UTC(2026, 6, 3, 12, 0, 0));
+  await writeMessage(hugeName, headerLines.join('\r\n'), 'cur');
+  await fs.utimes(path.join(curDir, hugeName), hugeTime, hugeTime);
+
+  const validName = 'small-header:2,S';
+  const validTime = new Date(Date.UTC(2026, 6, 3, 11, 0, 0));
+  await writeMessage(
+    validName,
+    simpleMessage({ subject: 'Small header', body: 'Visible message' }),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, validName), validTime, validTime);
+
+  const hugeSize = (await fs.stat(path.join(curDir, hugeName))).size;
+  assert.ok(hugeSize > 32 * 1024, 'huge header should be larger than the limit');
+  assert.ok(hugeSize < 64 * 1024, 'huge header should be below the message limit');
+
+  const originalOpen = fs.open;
+  let hugeBytes = 0;
+  fs.open = async (filePath, ...args) => {
+    const name = path.basename(String(filePath));
+    const handle = await originalOpen.call(fs, filePath, ...args);
+    return {
+      stat: (...statArgs) => handle.stat(...statArgs),
+      read: async (...readArgs) => {
+        const result = await handle.read(...readArgs);
+        if (name === hugeName) hugeBytes += result.bytesRead;
+        return result;
+      },
+      close: (...closeArgs) => handle.close(...closeArgs)
+    };
+  };
+  let listed;
+  try {
+    listed = await mail.listMessages(LOCAL, 'inbox');
+  } finally {
+    fs.open = originalOpen;
+  }
+
+  assert.ok(hugeBytes > 0, 'huge header should be checked');
+  assert.ok(
+    hugeBytes <= 32 * 1024,
+    `header check should stop at the limit (${hugeBytes} of ${hugeSize} bytes)`
+  );
+  assert.deepEqual(
+    listed.map((entry) => entry.id),
+    ['small-header']
+  );
+});
+
+test('mailbox validation skips multipart messages with overlong lines without newlines', async () => {
+  setLimits({ messageSize: '128K', parts: '3' });
+  const curDir = path.join(root, LOCAL, 'cur');
+  const longName = 'long-line:2,S';
+  const longTime = new Date(Date.UTC(2026, 6, 4, 12, 0, 0));
+  await writeMessage(
+    longName,
+    multipartMessage([textPart('x'.repeat(96 * 1024))], 'long-line-boundary'),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, longName), longTime, longTime);
+
+  const validName = 'short-line:2,S';
+  const validTime = new Date(Date.UTC(2026, 6, 4, 11, 0, 0));
+  await writeMessage(
+    validName,
+    multipartMessage([textPart('short body')], 'short-line-boundary'),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, validName), validTime, validTime);
+
+  const longSize = (await fs.stat(path.join(curDir, longName))).size;
+  assert.ok(longSize > 96 * 1024, 'long line message should exceed the line limit');
+
+  const originalOpen = fs.open;
+  let longBytes = 0;
+  fs.open = async (filePath, ...args) => {
+    const name = path.basename(String(filePath));
+    const handle = await originalOpen.call(fs, filePath, ...args);
+    return {
+      stat: (...statArgs) => handle.stat(...statArgs),
+      read: async (...readArgs) => {
+        const result = await handle.read(...readArgs);
+        if (name === longName) longBytes += result.bytesRead;
+        return result;
+      },
+      close: (...closeArgs) => handle.close(...closeArgs)
+    };
+  };
+  let listed;
+  try {
+    listed = await mail.listMessages(LOCAL, 'inbox');
+  } finally {
+    fs.open = originalOpen;
+  }
+
+  assert.ok(longBytes > 0, 'long line message should be checked');
+  assert.ok(
+    longBytes < longSize / 2,
+    `line check should stop near the limit (${longBytes} of ${longSize} bytes)`
+  );
+  assert.deepEqual(
+    listed.map((entry) => entry.id),
+    ['short-line']
+  );
+});
+
 test('message size limit accepts the exact limit, rejects larger messages, and skips them in lists', async () => {
   setLimits({ messageSize: '512B' });
   await writeMessage('exact-limit', fixedSizeMessage(512), 'new');

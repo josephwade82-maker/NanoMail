@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   isValidLocalPart,
   mailConcurrency,
@@ -29,6 +29,8 @@ const EMPTY_BUFFER = Buffer.alloc(0);
 const LIST_LIMIT = 300;
 const LIST_CACHE_MAX_ENTRIES = 64;
 const SUMMARY_CACHE_MAX_ENTRIES = 4096;
+const VALIDATION_CACHE_VERSION = 1;
+const VALIDATION_CACHE_DIR = '.nanomail-cache';
 const HEADER_CHUNK_SIZE = 256;
 const MIME_HEADER_LIMIT = 32 * 1024;
 const MIME_LINE_LIMIT = 32 * 1024;
@@ -1124,6 +1126,108 @@ function groupNeedsValidation(
 
 const mailboxIndexCache = new Map<string, MailboxIndex>();
 
+interface SavedValidation {
+  invalid: Map<string, string>;
+  unreadOverrides: Map<string, GroupUnreadOverride>;
+}
+
+interface SavedValidationEntry {
+  base: string;
+  signature: string;
+  valid: boolean;
+  unread?: boolean;
+}
+
+function validationCachePath(dir: string): string {
+  const key = createHash('sha256').update(dir).digest('hex');
+  return path.join(maildirRoot(), VALIDATION_CACHE_DIR, `validation-${key}.json`);
+}
+
+async function readSavedValidation(
+  dir: string,
+  validationKey: string
+): Promise<SavedValidation | null> {
+  try {
+    const raw = await fs.readFile(validationCachePath(dir), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const cache = parsed as {
+      version?: unknown;
+      validationKey?: unknown;
+      entries?: unknown;
+    };
+    if (
+      cache.version !== VALIDATION_CACHE_VERSION ||
+      cache.validationKey !== validationKey ||
+      !Array.isArray(cache.entries)
+    ) {
+      return null;
+    }
+    const invalid = new Map<string, string>();
+    const unreadOverrides = new Map<string, GroupUnreadOverride>();
+    for (const item of cache.entries) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as {
+        base?: unknown;
+        signature?: unknown;
+        valid?: unknown;
+        unread?: unknown;
+      };
+      if (
+        typeof entry.base !== 'string' ||
+        entry.base.length === 0 ||
+        entry.base.length > 255 ||
+        typeof entry.signature !== 'string' ||
+        entry.signature.length === 0
+      ) {
+        continue;
+      }
+      if (entry.valid === true) {
+        if (typeof entry.unread !== 'boolean') continue;
+        unreadOverrides.set(entry.base, { signature: entry.signature, unread: entry.unread });
+      } else if (entry.valid === false) {
+        invalid.set(entry.base, entry.signature);
+      }
+    }
+    return { invalid, unreadOverrides };
+  } catch {
+    return null;
+  }
+}
+
+async function saveMailboxValidation(dir: string, entry: MailboxIndex): Promise<void> {
+  const savedEntries: SavedValidationEntry[] = [];
+  for (const group of entry.groups) {
+    if (entry.invalid.get(group.base) === group.signature) {
+      savedEntries.push({ base: group.base, signature: group.signature, valid: false });
+      continue;
+    }
+    const override = entry.unreadOverrides.get(group.base);
+    if (override?.signature === group.signature) {
+      savedEntries.push({
+        base: group.base,
+        signature: group.signature,
+        valid: true,
+        unread: override.unread
+      });
+    }
+  }
+  const payload = JSON.stringify({
+    version: VALIDATION_CACHE_VERSION,
+    validationKey: entry.validationKey,
+    entries: savedEntries
+  });
+  const filePath = validationCachePath(dir);
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    await fs.writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tempPath, filePath);
+  } catch {
+    await fs.rm(tempPath, { force: true }).catch(() => undefined);
+  }
+}
+
 interface SummaryCacheEntry {
   sourceName: string;
   sourceInNew: boolean;
@@ -1203,23 +1307,23 @@ export function parsePageParam(value: string | null): number {
   return Number.isSafeInteger(page) ? page : 1;
 }
 
-interface PageSnapshot {
+interface PagePosition {
   newestMtime: number;
   base: string;
 }
 
-function compareGroupOrder(a: PageSnapshot, b: PageSnapshot): number {
+function compareGroupOrder(a: PagePosition, b: PagePosition): number {
   if (a.newestMtime !== b.newestMtime) return b.newestMtime - a.newestMtime;
   return a.base === b.base ? 0 : a.base < b.base ? 1 : -1;
 }
 
-function encodeSnapshot(group: PageSnapshot): string {
-  return Buffer.from(JSON.stringify([group.newestMtime, group.base]), 'utf8').toString(
+function encodePagePosition(position: PagePosition): string {
+  return Buffer.from(JSON.stringify([position.newestMtime, position.base]), 'utf8').toString(
     'base64url'
   );
 }
 
-function parseSnapshot(value: string | null): PageSnapshot | null {
+function parsePagePosition(value: string | null): PagePosition | null {
   if (!value || value.length > 1024) return null;
   try {
     const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
@@ -1235,7 +1339,7 @@ function parseSnapshot(value: string | null): PageSnapshot | null {
       return { newestMtime: parsed[0], base: parsed[1] };
     }
   } catch {
-    // Ignore a malformed snapshot and use the live mailbox order.
+    // Ignore a malformed marker and use the live mailbox order.
   }
   return null;
 }
@@ -1395,7 +1499,8 @@ async function readMailboxIndex(
   dir: string,
   listing: MailboxListing,
   validationKey: string,
-  previous: MailboxIndex | undefined
+  previous: MailboxIndex | undefined,
+  saved: SavedValidation | null = null
 ): Promise<MailboxIndex> {
   const files = await collectMailboxFiles(dir, listing, previous);
   const groups = new Map<string, MessageGroup>();
@@ -1414,12 +1519,13 @@ async function readMailboxIndex(
     .sort(compareGroupOrder);
   const invalid = new Map<string, string>();
   const unreadOverrides = new Map<string, GroupUnreadOverride>();
-  if (previous && previous.validationKey === validationKey) {
+  const seed = previous && previous.validationKey === validationKey ? previous : saved;
+  if (seed) {
     for (const group of sortedGroups) {
-      if (previous.invalid.get(group.base) === group.signature) {
+      if (seed.invalid.get(group.base) === group.signature) {
         invalid.set(group.base, group.signature);
       }
-      const override = previous.unreadOverrides.get(group.base);
+      const override = seed.unreadOverrides.get(group.base);
       if (override?.signature === group.signature) {
         unreadOverrides.set(group.base, override);
       }
@@ -1429,13 +1535,15 @@ async function readMailboxIndex(
     groupNeedsValidation(invalid, unreadOverrides, group)
   );
   await validateMailboxGroups(pending, invalid, unreadOverrides, maxMessageBytes());
-  return {
+  const entry: MailboxIndex = {
     fingerprint: listing.fingerprint,
     validationKey,
     groups: sortedGroups,
     invalid,
     unreadOverrides
   };
+  await saveMailboxValidation(dir, entry);
+  return entry;
 }
 
 function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
@@ -1464,7 +1572,8 @@ async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
     mailboxIndexCache.set(dir, cached);
     return cached;
   }
-  const entry = await readMailboxIndex(dir, listing, validationKey, cached);
+  const saved = cached ? null : await readSavedValidation(dir, validationKey);
+  const entry = await readMailboxIndex(dir, listing, validationKey, cached, saved);
   storeMailboxIndex(dir, entry);
   return entry;
 }
@@ -1473,7 +1582,9 @@ export async function listMailboxPage(
   local: string,
   folder: MailFolder,
   requestedPage = 1,
-  requestedSnapshot: string | null = null
+  requestedSnapshot: string | null = null,
+  requestedOlderThan: string | null = null,
+  requestedNewerThan: string | null = null
 ): Promise<MailboxPage> {
   const dir = boxDir(local, folder);
   const index = await getMailboxIndex(dir);
@@ -1483,28 +1594,44 @@ export async function listMailboxPage(
       group.copies.some((copy) => copy.size <= maxBytes) &&
       index.invalid.get(group.base) !== group.signature
   );
-  const requestedKey = parseSnapshot(requestedSnapshot);
+  const requestedKey = parsePagePosition(requestedSnapshot);
   const snapshotKey =
     requestedKey ??
     (groups[0] ? { newestMtime: groups[0].newestMtime, base: groups[0].base } : null);
   const snapshot = requestedKey
     ? requestedSnapshot
     : snapshotKey
-      ? encodeSnapshot(snapshotKey)
+      ? encodePagePosition(snapshotKey)
       : null;
-  const sortedGroups = snapshotKey
+  const visibleGroups = snapshotKey
     ? groups.filter((group) => compareGroupOrder(snapshotKey, group) <= 0)
     : groups;
-  const knownTotal = sortedGroups.length;
+  const knownTotal = visibleGroups.length;
   const knownTotalPages = Math.max(1, Math.ceil(knownTotal / LIST_LIMIT));
   const page = Math.min(
     Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1,
     knownTotalPages
   );
-  let next = (page - 1) * LIST_LIMIT;
+  const olderKey = parsePagePosition(requestedOlderThan);
+  const newerKey = parsePagePosition(requestedNewerThan);
+  const hasMarker = olderKey !== null || newerKey !== null;
+  const candidates = hasMarker
+    ? visibleGroups.filter(
+        (group) =>
+          (!olderKey || compareGroupOrder(olderKey, group) < 0) &&
+          (!newerKey || compareGroupOrder(newerKey, group) > 0)
+      )
+    : visibleGroups;
+  let next = 0;
+  if (newerKey && !olderKey) {
+    next = Math.max(0, candidates.length - LIST_LIMIT);
+  } else if (!hasMarker) {
+    next = (page - 1) * LIST_LIMIT;
+  }
 
   const messages: MailSummary[] = [];
   const skippedBases = new Set<string>();
+  const includedBases = new Set<string>();
 
   async function readBatch(batch: IndexedMessageGroup[]): Promise<void> {
     let batchNext = 0;
@@ -1584,6 +1711,7 @@ export async function listMailboxPage(
           }
         }
         messages.push(summary);
+        includedBases.add(candidate.base);
         index.invalid.delete(candidate.base);
         index.unreadOverrides.set(candidate.base, {
           signature: candidate.signature,
@@ -1597,16 +1725,24 @@ export async function listMailboxPage(
   // Read only the candidates needed to fill this page. If a file group has no
   // readable copy, continue to older candidates so skipped files do not leave
   // holes in pages or block access to older mail.
-  while (messages.length < LIST_LIMIT && next < sortedGroups.length) {
-    const batch = sortedGroups.slice(next, next + LIST_LIMIT - messages.length);
+  while (messages.length < LIST_LIMIT && next < candidates.length) {
+    const batch = candidates.slice(next, next + LIST_LIMIT - messages.length);
     next += batch.length;
     await readBatch(batch);
+  }
+
+  let firstIncluded: IndexedMessageGroup | null = null;
+  let lastIncluded: IndexedMessageGroup | null = null;
+  for (const group of candidates) {
+    if (!includedBases.has(group.base)) continue;
+    if (!firstIncluded) firstIncluded = group;
+    lastIncluded = group;
   }
 
   const total = Math.max(0, knownTotal - skippedBases.size);
   const totalPages = Math.max(1, Math.ceil(total / LIST_LIMIT));
   let totalUnread = 0;
-  for (const group of sortedGroups) {
+  for (const group of visibleGroups) {
     if (skippedBases.has(group.base) || index.invalid.get(group.base) === group.signature) {
       continue;
     }
@@ -1626,7 +1762,9 @@ export async function listMailboxPage(
     page,
     pageSize: LIST_LIMIT,
     totalPages,
-    snapshot
+    snapshot,
+    olderMarker: lastIncluded ? encodePagePosition(lastIncluded) : null,
+    newerMarker: firstIncluded ? encodePagePosition(firstIncluded) : null
   };
 }
 

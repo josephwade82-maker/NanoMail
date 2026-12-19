@@ -9,7 +9,9 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     user.local,
     'junk',
     parsePageParam(url.searchParams.get('page')),
-    url.searchParams.get('snapshot')
+    url.searchParams.get('snapshot'),
+    url.searchParams.get('olderThan'),
+    url.searchParams.get('newerThan')
   );
 };
 

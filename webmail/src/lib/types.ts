@@ -29,6 +29,8 @@ export interface MailboxPage {
   pageSize: number;
   totalPages: number;
   snapshot: string | null;
+  olderMarker: string | null;
+  newerMarker: string | null;
 }
 
 export interface MailAttachment {

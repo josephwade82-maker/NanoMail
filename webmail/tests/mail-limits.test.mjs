@@ -611,7 +611,9 @@ test('empty folders return an empty first page for Inbox, Junk, and Sent', async
         page: 1,
         pageSize: 300,
         totalPages: 1,
-        snapshot: null
+        snapshot: null,
+        olderMarker: null,
+        newerMarker: null
       });
     }
     const loaded = await route.load({
@@ -625,7 +627,9 @@ test('empty folders return an empty first page for Inbox, Junk, and Sent', async
       page: 1,
       pageSize: 300,
       totalPages: 1,
-      snapshot: null
+      snapshot: null,
+      olderMarker: null,
+      newerMarker: null
     });
   }
 });
@@ -828,6 +832,151 @@ test('mailbox snapshots keep older pages stable when new mail arrives', async ()
   assert.equal(invalidSnapshot.messages[0].id, 'arrival-2');
 });
 
+test('page markers keep later pages stable after an earlier inbox message is deleted', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 650;
+  const baseTime = Date.UTC(2026, 10, 1, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-delete',
+    total,
+    baseTime,
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(first.messages.length, 300);
+  assert.equal(first.messages[0].id, ids[649]);
+  assert.equal(first.messages[299].id, ids[350]);
+  assert.equal(typeof first.snapshot, 'string');
+  assert.equal(typeof first.olderMarker, 'string');
+  const snapshot = first.snapshot;
+  const olderMarker = first.olderMarker;
+  assert.ok(snapshot);
+  assert.ok(olderMarker);
+
+  const deletedId = ids[500];
+  await fs.rm(path.join(root, LOCAL, 'cur', `${deletedId}:2,S`));
+
+  const loadedPage2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(snapshot)}&olderThan=${encodeURIComponent(olderMarker)}`
+    )
+  });
+  assert.equal(loadedPage2.total, total - 1);
+  assert.equal(loadedPage2.unread, 0);
+  assert.equal(loadedPage2.page, 2);
+  assert.equal(loadedPage2.totalPages, 3);
+  assert.equal(loadedPage2.messages.length, 300);
+  assert.equal(loadedPage2.messages[0].id, ids[349]);
+  assert.equal(loadedPage2.messages[299].id, ids[50]);
+  assert.equal(loadedPage2.messages.some((entry) => entry.id === deletedId), false);
+
+  assert.equal(typeof loadedPage2.olderMarker, 'string');
+  const page3 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    3,
+    snapshot,
+    loadedPage2.olderMarker
+  );
+  assert.equal(page3.total, total - 1);
+  assert.equal(page3.page, 3);
+  assert.equal(page3.totalPages, 3);
+  assert.equal(page3.messages.length, 50);
+  assert.equal(page3.messages[0].id, ids[49]);
+  assert.equal(page3.messages[49].id, ids[0]);
+  assert.equal(typeof page3.newerMarker, 'string');
+
+  const combined = [...first.messages, ...loadedPage2.messages, ...page3.messages]
+    .map((entry) => entry.id)
+    .filter((id) => id !== deletedId);
+  assert.equal(combined.length, total - 1);
+  assert.equal(new Set(combined).size, total - 1);
+
+  const backToPage2 = await inboxRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/inbox?page=2&snapshot=${encodeURIComponent(snapshot)}&newerThan=${encodeURIComponent(page3.newerMarker)}`
+    )
+  });
+  assert.equal(backToPage2.page, 2);
+  assert.equal(backToPage2.messages.length, 300);
+  assert.deepEqual(
+    backToPage2.messages.map((entry) => entry.id),
+    loadedPage2.messages.map((entry) => entry.id)
+  );
+
+  const refreshedPage1 = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(refreshedPage1.total, total - 1);
+  assert.equal(refreshedPage1.messages.length, 300);
+  assert.equal(refreshedPage1.messages[299].id, ids[349]);
+  assert.ok(refreshedPage1.olderMarker);
+  assert.notEqual(refreshedPage1.olderMarker, olderMarker);
+
+  const refreshedPage2 = await mail.listMailboxPage(
+    LOCAL,
+    'inbox',
+    2,
+    refreshedPage1.snapshot,
+    refreshedPage1.olderMarker
+  );
+  assert.equal(refreshedPage2.messages.length, 300);
+  assert.equal(refreshedPage2.messages[0].id, ids[348]);
+  assert.equal(refreshedPage2.messages[299].id, ids[49]);
+  const refreshedPage1Ids = new Set(refreshedPage1.messages.map((entry) => entry.id));
+  assert.equal(
+    refreshedPage2.messages.some((entry) => refreshedPage1Ids.has(entry.id)),
+    false
+  );
+});
+
+test('page markers keep later pages stable after an earlier junk message is moved', async () => {
+  setLimits({ messageSize: '64K' });
+  const total = 302;
+  const baseTime = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const ids = await writeNumberedMessages({
+    prefix: 'anchor-move',
+    total,
+    baseTime,
+    folder: '.Junk',
+    label: 'Junk anchor',
+    sub: () => 'cur',
+    fileName: (id) => `${id}:2,S`
+  });
+
+  const first = await mail.listMailboxPage(LOCAL, 'junk', 1);
+  assert.equal(first.messages.length, 300);
+  assert.equal(first.messages[0].id, ids[301]);
+  assert.equal(first.messages[299].id, ids[2]);
+  assert.equal(typeof first.snapshot, 'string');
+  assert.equal(typeof first.olderMarker, 'string');
+  const snapshot = first.snapshot;
+  const olderMarker = first.olderMarker;
+  assert.ok(snapshot);
+  assert.ok(olderMarker);
+
+  const movedId = ids[200];
+  assert.equal(await mail.moveMessageToInbox(LOCAL, movedId), 'moved');
+
+  const page2 = await junkRoute.load({
+    locals: { user: { local: LOCAL } },
+    url: new URL(
+      `http://localhost/junk?page=2&snapshot=${encodeURIComponent(snapshot)}&olderThan=${encodeURIComponent(olderMarker)}`
+    )
+  });
+  assert.equal(page2.total, total - 1);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.messages.length, 2);
+  assert.deepEqual(
+    page2.messages.map((entry) => entry.id),
+    [ids[1], ids[0]]
+  );
+  assert.equal(page2.messages.some((entry) => entry.id === movedId), false);
+});
+
 test('mailbox index refreshes by filename changes without a full scan or stat pass', async () => {
   setLimits({ messageSize: '64K' });
   const total = 301;
@@ -919,6 +1068,167 @@ test('mailbox index refreshes by filename changes without a full scan or stat pa
   const renamedMessage = renamed.result.messages.find((entry) => entry.id === 'cache-005');
   assert.ok(renamedMessage);
   assert.equal(renamedMessage.unread, false);
+});
+
+test('saved mailbox validation results are reused after a restart', async () => {
+  setLimits({ messageSize: '64K', parts: '2' });
+  const total = 301;
+  const baseTime = Date.UTC(2026, 9, 1, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+  const ids = Array.from(
+    { length: total },
+    (_, index) => `saved-${String(index).padStart(3, '0')}`
+  );
+  await Promise.all(
+    ids.map(async (id, index) => {
+      const stamp = new Date(baseTime + index * minute);
+      await writeMessage(
+        `${id}:2,S`,
+        simpleMessage({
+          subject: `Saved message ${index}`,
+          body: `Body for saved message ${index}`,
+          date: stamp.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, `${id}:2,S`), stamp, stamp);
+    })
+  );
+
+  const brokenStamp = new Date(baseTime - 3 * minute);
+  await writeMessage(
+    'saved-broken:2,S',
+    multipartMessage([textPart('first'), textPart('second'), textPart('third')]),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'saved-broken:2,S'), brokenStamp, brokenStamp);
+  const oversizedStamp = new Date(baseTime - 2 * minute);
+  await writeMessage(
+    'saved-oversized:2,S',
+    Buffer.concat([
+      Buffer.from(simpleMessage({ subject: 'Saved oversized' })),
+      Buffer.alloc(70 * 1024, 0x78)
+    ]),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'saved-oversized:2,S'), oversizedStamp, oversizedStamp);
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(first.total, total);
+  assert.equal(first.unread, 0);
+  assert.equal(first.messages.length, 300);
+
+  const restarted = await vite.ssrLoadModule('/src/lib/server/mail.ts?restart=validation-reuse');
+  const originalOpen = fs.open;
+  const opened = new Map();
+  fs.open = async (filePath, ...args) => {
+    const name = path.basename(String(filePath));
+    opened.set(name, (opened.get(name) ?? 0) + 1);
+    return originalOpen.call(fs, filePath, ...args);
+  };
+  let loaded;
+  try {
+    loaded = await restarted.listMailboxPage(LOCAL, 'inbox', 1);
+  } finally {
+    fs.open = originalOpen;
+  }
+
+  assert.equal(loaded.total, total);
+  assert.equal(loaded.unread, 0);
+  assert.equal(loaded.totalPages, 2);
+  assert.equal(loaded.messages.length, 300);
+  assert.equal(loaded.messages[0].id, ids[300]);
+  assert.equal(loaded.messages[299].id, ids[1]);
+  assert.equal(opened.get(`${ids[0]}:2,S`) ?? 0, 0, 'older message should not be validated again');
+  assert.equal(opened.get('saved-broken:2,S') ?? 0, 0, 'broken multipart message should not be validated again');
+  assert.equal(opened.get('saved-oversized:2,S') ?? 0, 0);
+  assert.equal(opened.size, 300);
+  for (const [name, count] of opened) {
+    assert.equal(count, 1, `${name} should be opened once for its page summary`);
+  }
+});
+
+test('saved validation results refresh after file changes and limit changes', async () => {
+  setLimits({ messageSize: '64K', parts: '2' });
+  const baseTime = Date.UTC(2026, 9, 2, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+  const ids = ['refresh-a', 'refresh-b'];
+  await Promise.all(
+    ids.map(async (id, index) => {
+      const stamp = new Date(baseTime + index * minute);
+      await writeMessage(
+        `${id}:2,S`,
+        simpleMessage({
+          subject: `Refresh message ${index === 0 ? 'A' : 'B'}`,
+          body: `Body for refresh message ${index}`,
+          date: stamp.toUTCString()
+        }),
+        'cur'
+      );
+      await fs.utimes(path.join(curDir, `${id}:2,S`), stamp, stamp);
+    })
+  );
+  const brokenStamp = new Date(baseTime - minute);
+  await writeMessage(
+    'refresh-parts:2,S',
+    multipartMessage([textPart('first'), textPart('second'), textPart('third')]),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'refresh-parts:2,S'), brokenStamp, brokenStamp);
+
+  const first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  assert.equal(first.total, 2);
+  assert.equal(first.messages.length, 2);
+
+  async function measureRestarted(query) {
+    const restarted = await vite.ssrLoadModule(`/src/lib/server/mail.ts?restart=${query}`);
+    const originalOpen = fs.open;
+    const opened = new Map();
+    fs.open = async (filePath, ...args) => {
+      const name = path.basename(String(filePath));
+      opened.set(name, (opened.get(name) ?? 0) + 1);
+      return originalOpen.call(fs, filePath, ...args);
+    };
+    try {
+      return { result: await restarted.listMailboxPage(LOCAL, 'inbox', 1), opened };
+    } finally {
+      fs.open = originalOpen;
+    }
+  }
+
+  await delay(20);
+  const updatedStamp = new Date(baseTime + 20 * minute);
+  await writeMessage(
+    'refresh-a:2,S',
+    simpleMessage({
+      subject: 'Refreshed message A',
+      body: 'Updated body for refresh message A',
+      date: updatedStamp.toUTCString()
+    }),
+    'cur'
+  );
+  await fs.utimes(path.join(curDir, 'refresh-a:2,S'), updatedStamp, updatedStamp);
+
+  const changed = await measureRestarted('validation-refresh-changed');
+  assert.equal(changed.result.total, 2);
+  assert.equal(changed.result.messages[0].id, 'refresh-a');
+  assert.equal(changed.result.messages[0].subject, 'Refreshed message A');
+  assert.equal(changed.opened.get('refresh-a:2,S'), 2);
+  assert.equal(changed.opened.get('refresh-b:2,S'), 1);
+  assert.equal(changed.opened.get('refresh-parts:2,S') ?? 0, 0);
+  assert.equal(changed.opened.size, 2);
+
+  setLimits({ messageSize: '64K', parts: '4' });
+  const relaxed = await measureRestarted('validation-refresh-limits');
+  assert.equal(relaxed.result.total, 3);
+  assert.equal(relaxed.result.messages.length, 3);
+  assert.ok(relaxed.result.messages.some((entry) => entry.id === 'refresh-parts'));
+  assert.equal(relaxed.opened.size, 3);
+  for (const [name, count] of relaxed.opened) {
+    assert.equal(count, 2, `${name} should be validated and summarized after a limit change`);
+  }
 });
 
 test('page summaries are cached for unchanged mail and invalidate on file changes', async () => {

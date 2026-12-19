@@ -33,5 +33,7 @@
     total={data.total}
     totalPages={data.totalPages}
     snapshot={data.snapshot}
+    olderMarker={data.olderMarker}
+    newerMarker={data.newerMarker}
   />
 </div>

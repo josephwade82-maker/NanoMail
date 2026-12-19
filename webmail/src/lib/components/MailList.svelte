@@ -12,6 +12,8 @@
     total: number;
     totalPages: number;
     snapshot: string | null;
+    olderMarker: string | null;
+    newerMarker: string | null;
   }
 
   let {
@@ -23,18 +25,28 @@
     pageSize,
     total,
     totalPages,
-    snapshot
+    snapshot,
+    olderMarker,
+    newerMarker
   }: Props = $props();
 
   const basePath = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
   const snapshotQuery = $derived(snapshot ? `&snapshot=${encodeURIComponent(snapshot)}` : '');
-  const newerHref = $derived(
-    page <= 2 ? basePath : `${basePath}?page=${page - 1}${snapshotQuery}`
+  const olderQuery = $derived(
+    olderMarker ? `&olderThan=${encodeURIComponent(olderMarker)}` : ''
   );
-  const olderHref = $derived(`${basePath}?page=${page + 1}${snapshotQuery}`);
+  const newerQuery = $derived(
+    newerMarker ? `&newerThan=${encodeURIComponent(newerMarker)}` : ''
+  );
+  const newerHref = $derived(
+    page <= 2 ? basePath : `${basePath}?page=${page - 1}${snapshotQuery}${newerQuery}`
+  );
+  const olderHref = $derived(
+    `${basePath}?page=${page + 1}${snapshotQuery}${olderQuery}`
+  );
   const hasPager = $derived(page > 1 || totalPages > 1);
-  const rangeStart = $derived((page - 1) * pageSize + 1);
   const rangeEnd = $derived(Math.min(total, (page - 1) * pageSize + messages.length));
+  const rangeStart = $derived(Math.max(1, rangeEnd - messages.length + 1));
 </script>
 
 {#if messages.length === 0}
@@ -101,7 +113,7 @@
           <span aria-hidden="true">←</span> Newer
         </a>
       {/if}
-      {#if page < totalPages}
+      {#if page < totalPages && olderMarker}
         <a class="btn btn-small btn-primary" href={olderHref} rel="next">
           Load older <span aria-hidden="true">→</span>
         </a>

@@ -194,11 +194,19 @@ before(async () => {
         name: 'nanomail-test-env',
         enforce: 'pre',
         resolveId(id) {
-          if (id === '$env/dynamic/private') return '\0nanomail-test-env';
+          if (id === '$app/env/private') return '\0nanomail-test-env';
         },
         load(id) {
           if (id === '\0nanomail-test-env') {
-            return 'export const env = globalThis.__nanomailTestEnv;';
+            const keys = [...LIMIT_ENV_KEYS, 'MAILDIR_ROOT'];
+            return [
+              'const target = globalThis.__nanomailTestEnv;',
+              ...keys.map((key) => `export let ${key} = target.${key};`),
+              ...keys.map(
+                (key) =>
+                  `Object.defineProperty(target, '${key}', { enumerable: true, configurable: true, get() { return ${key}; }, set(value) { ${key} = value; } });`
+              )
+            ].join('\n');
           }
         }
       }
@@ -218,7 +226,7 @@ after(async () => {
 });
 
 beforeEach(async () => {
-  for (const key of LIMIT_ENV_KEYS) delete env[key];
+  for (const key of LIMIT_ENV_KEYS) env[key] = undefined;
   env.MAILDIR_ROOT = root;
   await fs.rm(root, { recursive: true, force: true });
   await fs.mkdir(path.join(root, LOCAL, 'new'), { recursive: true });

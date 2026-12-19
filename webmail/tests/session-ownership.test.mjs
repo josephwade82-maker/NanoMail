@@ -133,11 +133,18 @@ before(async () => {
         name: 'nanomail-test-env',
         enforce: 'pre',
         resolveId(id) {
-          if (id === '$env/dynamic/private') return '\0nanomail-test-env';
+          if (id === '$app/env/private') return '\0nanomail-test-env';
         },
         load(id) {
           if (id === '\0nanomail-test-env') {
-            return 'export const env = globalThis.__nanomailTestEnv;';
+            return [
+              'const target = globalThis.__nanomailTestEnv;',
+              ...ENV_KEYS.map((key) => `export let ${key} = target.${key};`),
+              ...ENV_KEYS.map(
+                (key) =>
+                  `Object.defineProperty(target, '${key}', { enumerable: true, configurable: true, get() { return ${key}; }, set(value) { ${key} = value; } });`
+              )
+            ].join('\n');
           }
         }
       }
@@ -156,7 +163,7 @@ after(async () => {
 });
 
 beforeEach(async () => {
-  for (const key of ENV_KEYS) delete env[key];
+  for (const key of ENV_KEYS) env[key] = undefined;
   env.SESSION_SECRET = 'session-owner-test-secret';
   env.MAIL_DOMAIN = 'example.com';
   env.MAIL_USERS = 'postmaster';

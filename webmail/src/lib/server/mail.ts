@@ -1757,11 +1757,16 @@ export async function listMailboxPage(
         messages.push(summary);
         includedBases.add(candidate.base);
         index.invalid.delete(candidate.base);
-        index.unreadOverrides.set(candidate.base, {
-          signature: candidate.signature,
-          unread: summary.unread,
-          dateMs: candidate.dateMs
-        });
+        const override = index.unreadOverrides.get(candidate.base);
+        if (override?.signature === candidate.signature) {
+          index.unreadOverrides.set(candidate.base, {
+            signature: candidate.signature,
+            unread: summary.unread,
+            dateMs: override.dateMs
+          });
+        }
+        // Without a validation result the group stays pending so the next load
+        // retries validation and sorts with its real message Date.
       }
     });
     await Promise.all(workers);

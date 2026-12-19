@@ -1730,6 +1730,86 @@ test('temporary validation errors on unopened pages retry on the next request', 
   assert.equal(page2.messages[0].subject, 'Recheck message 0');
 });
 
+test('a successful summary after a transient validation failure leaves the group for revalidation', async () => {
+  setLimits({ messageSize: '64K' });
+  const baseTime = Date.UTC(2026, 4, 5, 12, 0, 0);
+  const minute = 60000;
+  const curDir = path.join(root, LOCAL, 'cur');
+  const targetName = 'revalidate-date:2,S';
+  const otherName = 'other-date:2,S';
+  const targetPath = path.join(curDir, targetName);
+  const otherPath = path.join(curDir, otherName);
+  await writeMessage(
+    targetName,
+    simpleMessage({
+      subject: 'Revalidate date target',
+      body: 'Target body',
+      date: new Date(baseTime + 10 * minute).toUTCString()
+    }),
+    'cur'
+  );
+  await fs.utimes(targetPath, new Date(baseTime - 10 * minute), new Date(baseTime - 10 * minute));
+  await writeMessage(
+    otherName,
+    simpleMessage({
+      subject: 'Other date message',
+      body: 'Other body',
+      date: new Date(baseTime).toUTCString()
+    }),
+    'cur'
+  );
+  await fs.utimes(otherPath, new Date(baseTime + 10 * minute), new Date(baseTime + 10 * minute));
+
+  let targetOpens = 0;
+  const originalOpen = fs.open;
+  fs.open = async (filePath, ...args) => {
+    if (String(filePath) === targetPath) {
+      targetOpens += 1;
+      if (targetOpens <= 3) {
+        const err = new Error('Temporary validation error');
+        err.code = 'EIO';
+        throw err;
+      }
+    }
+    return originalOpen.call(fs, filePath, ...args);
+  };
+  let first;
+  let second;
+  let third;
+  try {
+    first = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+    assert.equal(targetOpens, 4);
+    second = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+    assert.equal(targetOpens, 5);
+    third = await mail.listMailboxPage(LOCAL, 'inbox', 1);
+  } finally {
+    fs.open = originalOpen;
+  }
+
+  assert.equal(first.total, 2);
+  assert.deepEqual(
+    first.messages.map((entry) => entry.id),
+    ['other-date', 'revalidate-date']
+  );
+  assert.equal(
+    first.messages.find((entry) => entry.id === 'revalidate-date')?.subject,
+    'Revalidate date target'
+  );
+
+  assert.equal(second.total, 2);
+  assert.deepEqual(
+    second.messages.map((entry) => entry.id),
+    ['revalidate-date', 'other-date']
+  );
+
+  assert.equal(third.total, 2);
+  assert.deepEqual(
+    third.messages.map((entry) => entry.id),
+    ['revalidate-date', 'other-date']
+  );
+  assert.equal(targetOpens, 5);
+});
+
 test('temporary summary read errors retry without hiding messages', async () => {
   setLimits({ messageSize: '64K' });
   const curDir = path.join(root, LOCAL, 'cur');

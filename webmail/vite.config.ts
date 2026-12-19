@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [
     sveltekit({
       preprocess: vitePreprocess(),
-      adapter: adapter({ out: 'build' })
+      adapter: adapter()
     })
   ]
 });

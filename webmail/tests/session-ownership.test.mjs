@@ -5,20 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import { testEnvPlugin } from './test-env-plugin.mjs';
 
 const WEBMAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const ENV_KEYS = [
-  'SESSION_SECRET',
-  'MAIL_DOMAIN',
-  'MAIL_USERS',
-  'MAIL_VUSERS_FILE',
-  'MAILDIR_ROOT',
-  'FORGEJO_MAILBOX_MAP',
-  'FORGEJO_URL',
-  'FORGEJO_CLIENT_ID',
-  'FORGEJO_CLIENT_SECRET',
-  'ORIGIN'
-];
 
 const env = {};
 let vite;
@@ -127,28 +116,7 @@ before(async () => {
     appType: 'custom',
     logLevel: 'error',
     optimizeDeps: { noDiscovery: true },
-    resolve: { alias: { '#lib': path.join(WEBMAIL_ROOT, 'src/lib') } },
-    plugins: [
-      {
-        name: 'nanomail-test-env',
-        enforce: 'pre',
-        resolveId(id) {
-          if (id === '$app/env/private') return '\0nanomail-test-env';
-        },
-        load(id) {
-          if (id === '\0nanomail-test-env') {
-            return [
-              'const target = globalThis.__nanomailTestEnv;',
-              ...ENV_KEYS.map((key) => `export let ${key} = target.${key};`),
-              ...ENV_KEYS.map(
-                (key) =>
-                  `Object.defineProperty(target, '${key}', { enumerable: true, configurable: true, get() { return ${key}; }, set(value) { ${key} = value; } });`
-              )
-            ].join('\n');
-          }
-        }
-      }
-    ],
+    plugins: [testEnvPlugin()],
     server: { middlewareMode: true }
   });
   sessionModule = await vite.ssrLoadModule('/src/lib/server/session.ts');
@@ -163,7 +131,6 @@ after(async () => {
 });
 
 beforeEach(async () => {
-  for (const key of ENV_KEYS) env[key] = undefined;
   env.SESSION_SECRET = 'session-owner-test-secret';
   env.MAIL_DOMAIN = 'example.com';
   env.MAIL_USERS = 'postmaster';

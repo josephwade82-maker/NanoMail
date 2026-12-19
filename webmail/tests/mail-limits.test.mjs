@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import { testEnvPlugin } from './test-env-plugin.mjs';
 
 const LOCAL = 'alice';
 const WEBMAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -188,29 +189,7 @@ before(async () => {
     appType: 'custom',
     logLevel: 'error',
     optimizeDeps: { noDiscovery: true },
-    resolve: { alias: { '#lib': path.join(WEBMAIL_ROOT, 'src/lib') } },
-    plugins: [
-      {
-        name: 'nanomail-test-env',
-        enforce: 'pre',
-        resolveId(id) {
-          if (id === '$app/env/private') return '\0nanomail-test-env';
-        },
-        load(id) {
-          if (id === '\0nanomail-test-env') {
-            const keys = [...LIMIT_ENV_KEYS, 'MAILDIR_ROOT'];
-            return [
-              'const target = globalThis.__nanomailTestEnv;',
-              ...keys.map((key) => `export let ${key} = target.${key};`),
-              ...keys.map(
-                (key) =>
-                  `Object.defineProperty(target, '${key}', { enumerable: true, configurable: true, get() { return ${key}; }, set(value) { ${key} = value; } });`
-              )
-            ].join('\n');
-          }
-        }
-      }
-    ],
+    plugins: [testEnvPlugin()],
     server: { middlewareMode: true }
   });
   mail = await vite.ssrLoadModule('/src/lib/server/mail.ts');

@@ -46,9 +46,11 @@ const SESSION_TOKEN = createSessionToken({
 async function newPage({
   authenticated = false,
   viewport = { width: 1280, height: 900 },
-  storedTheme
+  storedTheme,
+  hasTouch = false,
+  isMobile = false
 } = {}) {
-  const context = await browser.newContext({ viewport });
+  const context = await browser.newContext({ viewport, hasTouch, isMobile });
   if (storedTheme) {
     await context.addInitScript((value) => {
       window.localStorage.setItem('nanomail-theme', value);
@@ -66,6 +68,35 @@ async function newPage({
     ]);
   }
   return { context, page: await context.newPage() };
+}
+
+async function touchSwipe(context, page, {
+  startX,
+  startY,
+  endX = startX,
+  endY,
+  steps = 10
+}) {
+  const session = await context.newCDPSession(page);
+  try {
+    const point = (x, y) => ({ x, y });
+    await session.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [point(startX, startY)]
+    });
+    for (let step = 1; step <= steps; step += 1) {
+      const x = Math.round(startX + ((endX - startX) * step) / steps);
+      const y = Math.round(startY + ((endY - startY) * step) / steps);
+      await session.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [point(x, y)]
+      });
+      await page.waitForTimeout(16);
+    }
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } finally {
+    await session.detach();
+  }
 }
 
 function rawMessage({ from, to, subject, date, messageId, body }) {
@@ -1150,6 +1181,92 @@ test('settings dialog locks scrolling without losing position and hides the page
     const yAfterClose = await page.evaluate(() => window.scrollY);
     await page.mouse.move(10, 10);
     await page.mouse.wheel(0, 300);
+    await page.waitForFunction((before) => window.scrollY > before, yAfterClose);
+  } finally {
+    await context.close();
+    await Promise.all(createdFiles.map((filePath) => fs.rm(filePath, { force: true })));
+  }
+});
+
+test('mobile settings dialog keeps background scrolling locked on touch input', { timeout: 60000 }, async () => {
+  const viewport = { width: 390, height: 844 };
+  const curDir = path.join(maildirRoot, 'alice', 'cur');
+  const createdFiles = [];
+  await Promise.all(
+    Array.from({ length: 20 }, async (_, index) => {
+      const id = `settings-touch-${String(index).padStart(2, '0')}`;
+      const stamp = new Date(Date.UTC(2021, 2, 2, 12, 0, 0) + index * 60000);
+      const filePath = path.join(curDir, `${id}:2,S`);
+      createdFiles.push(filePath);
+      await fs.writeFile(
+        filePath,
+        rawMessage({
+          from: `Touch Sender ${index} <touch${index}@example.com>`,
+          to: 'Alice <alice@example.com>',
+          subject: `Touch message ${index}`,
+          date: stamp.toUTCString(),
+          messageId: `${id}@example.com`,
+          body: `Touch body ${index}`
+        }),
+        'utf8'
+      );
+      await fs.utimes(filePath, stamp, stamp);
+    })
+  );
+
+  const { context, page } = await newPage({
+    authenticated: true,
+    viewport,
+    hasTouch: true,
+    isMobile: true
+  });
+  try {
+    await page.goto(`${baseUrl}/inbox`, { waitUntil: 'networkidle' });
+    await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
+    const dimensions = await page.evaluate(() => ({
+      scrollHeight: document.documentElement.scrollHeight,
+      innerHeight: window.innerHeight
+    }));
+    assert.ok(
+      dimensions.scrollHeight > dimensions.innerHeight + 100,
+      'page should be scrollable before opening settings'
+    );
+
+    await touchSwipe(context, page, { startX: 195, startY: 600, endY: 200 });
+    await page.waitForFunction(() => window.scrollY > 0);
+    await page.evaluate(() => window.scrollTo(0, 0));
+
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    await dialog.waitFor();
+    await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'radio');
+    const yBeforeOpen = await page.evaluate(() => window.scrollY);
+    assert.equal(yBeforeOpen, 0);
+    assert.equal(await page.evaluate(() => document.documentElement.style.overflow), 'hidden');
+
+    const panelBox = await page.locator('.settings-panel').boundingBox();
+    assert.ok(panelBox && panelBox.height > 100, 'settings panel should be visible');
+    const panelCenterX = Math.round(panelBox.x + panelBox.width / 2);
+    const panelTop = Math.round(panelBox.y);
+
+    await touchSwipe(context, page, { startX: 195, startY: 300, endY: 80 });
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => window.scrollY), yBeforeOpen);
+
+    await touchSwipe(context, page, {
+      startX: panelCenterX,
+      startY: panelTop + 20,
+      endY: panelTop - 100
+    });
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => window.scrollY), yBeforeOpen);
+
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.documentElement.style.overflow), '');
+
+    const yAfterClose = await page.evaluate(() => window.scrollY);
+    await touchSwipe(context, page, { startX: 195, startY: 600, endY: 200 });
     await page.waitForFunction((before) => window.scrollY > before, yAfterClose);
   } finally {
     await context.close();

@@ -27,7 +27,6 @@ export { sanitizeHtml };
 const HOSTNAME = os.hostname().replace(/[^A-Za-z0-9.-]/g, '') || 'nanomail';
 const EMPTY_BUFFER = Buffer.alloc(0);
 const LIST_LIMIT = 300;
-const LIST_CACHE_TTL_MS = 5_000;
 const LIST_CACHE_MAX_ENTRIES = 64;
 const SUMMARY_CACHE_MAX_ENTRIES = 4096;
 const HEADER_CHUNK_SIZE = 256;
@@ -955,12 +954,20 @@ interface GroupUnreadOverride {
 }
 
 interface MailboxIndex {
-  expiresAt: number;
   fingerprint: string;
   validationKey: string;
   groups: IndexedMessageGroup[];
   invalid: Map<string, string>;
   unreadOverrides: Map<string, GroupUnreadOverride>;
+}
+
+function groupNeedsValidation(
+  invalid: Map<string, string>,
+  unreadOverrides: Map<string, GroupUnreadOverride>,
+  group: IndexedMessageGroup
+): boolean {
+  if (invalid.get(group.base) === group.signature) return false;
+  return unreadOverrides.get(group.base)?.signature !== group.signature;
 }
 
 const mailboxIndexCache = new Map<string, MailboxIndex>();
@@ -1265,15 +1272,13 @@ async function readMailboxIndex(
       }
     }
   }
-  const pending = sortedGroups.filter((group) => {
-    if (invalid.get(group.base) === group.signature) return false;
-    return unreadOverrides.get(group.base)?.signature !== group.signature;
-  });
+  const pending = sortedGroups.filter((group) =>
+    groupNeedsValidation(invalid, unreadOverrides, group)
+  );
   await validateMailboxGroups(pending, invalid, unreadOverrides, maxMessageBytes());
   return {
     fingerprint: listing.fingerprint,
     validationKey,
-    expiresAt: Date.now() + LIST_CACHE_TTL_MS,
     groups: sortedGroups,
     invalid,
     unreadOverrides
@@ -1293,23 +1298,18 @@ function storeMailboxIndex(dir: string, entry: MailboxIndex): void {
 async function getMailboxIndex(dir: string): Promise<MailboxIndex> {
   const listing = await readMailboxListing(dir);
   const validationKey = `${maxMessageBytes()}:${maxMimeParts()}`;
-  const now = Date.now();
   const cached = mailboxIndexCache.get(dir);
   if (
     cached &&
     cached.fingerprint === listing.fingerprint &&
-    cached.validationKey === validationKey
+    cached.validationKey === validationKey &&
+    !cached.groups.some((group) =>
+      groupNeedsValidation(cached.invalid, cached.unreadOverrides, group)
+    )
   ) {
-    const unresolved = cached.groups.some((group) => {
-      if (cached.invalid.get(group.base) === group.signature) return false;
-      return cached.unreadOverrides.get(group.base)?.signature !== group.signature;
-    });
-    if (cached.expiresAt > now || !unresolved) {
-      cached.expiresAt = now + LIST_CACHE_TTL_MS;
-      mailboxIndexCache.delete(dir);
-      mailboxIndexCache.set(dir, cached);
-      return cached;
-    }
+    mailboxIndexCache.delete(dir);
+    mailboxIndexCache.set(dir, cached);
+    return cached;
   }
   const entry = await readMailboxIndex(dir, listing, validationKey, cached);
   storeMailboxIndex(dir, entry);

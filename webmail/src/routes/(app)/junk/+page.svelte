@@ -1,5 +1,5 @@
 <script lang="ts">
-  import MailList from '$lib/components/MailList.svelte';
+  import MailList from '#lib/components/MailList.svelte';
   import type { PageProps } from './$types';
 
   let { data, form }: PageProps = $props();

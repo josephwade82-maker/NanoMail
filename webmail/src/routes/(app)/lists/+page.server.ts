@@ -6,7 +6,7 @@ import {
   isSenderList,
   normalizeSenderAddress,
   removeSenderEntry
-} from '$lib/server/senderLists';
+} from '#lib/server/senderLists';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals }) => {

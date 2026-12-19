@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { origin, sessionSecret } from './config';
 import { normalizeForgejoUserId } from './forgejoMailboxMap.mjs';
-import type { SessionUser } from '$lib/types';
+import type { SessionUser } from '#lib/types';
 
 export const SESSION_COOKIE = 'nanomail_session';
 const MAX_AGE_SECONDS = 60 * 60 * 24 * 7;

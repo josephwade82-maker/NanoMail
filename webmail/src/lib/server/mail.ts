@@ -12,14 +12,14 @@ import {
   storageLowSpacePercent,
   storageTotalBytes
 } from './config';
-import { sanitizeHtml } from '$lib/sanitizeHtml.mjs';
+import { sanitizeHtml } from '#lib/sanitizeHtml.mjs';
 import type {
   MailAttachment,
   MailFolder,
   MailMessage,
   MailSummary,
   StorageInfo
-} from '$lib/types';
+} from '#lib/types';
 
 export { sanitizeHtml };
 

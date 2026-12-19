@@ -1,9 +1,9 @@
-import type { Handle } from '@sveltejs/kit';
-import { isConfiguredMailbox } from '$lib/server/config';
-import { mailboxExists } from '$lib/server/mail';
-import { isMailboxOwnedByUser } from '$lib/server/oauth';
-import { SESSION_COOKIE, verifySessionToken } from '$lib/server/session';
-import type { SessionUser } from '$lib/types';
+import type { Handle } from '@sveltejs/kit/hooks';
+import { isConfiguredMailbox } from '#lib/server/config';
+import { mailboxExists } from '#lib/server/mail';
+import { isMailboxOwnedByUser } from '#lib/server/oauth';
+import { SESSION_COOKIE, verifySessionToken } from '#lib/server/session';
+import type { SessionUser } from '#lib/types';
 
 async function ownsMappedMailbox(user: SessionUser): Promise<boolean> {
   try {

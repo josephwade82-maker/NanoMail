@@ -11,7 +11,7 @@ Self-hosted mail server on Alpine Linux.
 
 ```
 Dockerfile                  Alpine image: OpenSMTPD + RSPAMD + Redis + Node webmail
-docker-compose.yml          Ports, volumes, environment (prebuilt image; used by Portainer)
+docker-compose.yml          Ports, volumes, environment (prebuilt image; used by Portainer) and optional cloudflared HTTPS profile
 docker-compose.override.yml Local image build, loaded automatically by Docker Compose
 docker/entrypoint.sh        Creates the 5 GB mail filesystem, tables, temporary TLS fallback, RSPAMD dirs
 docker/smtpd.conf           OpenSMTPD template (MX, submission, RSPAMD filter, Maildir)
@@ -36,20 +36,27 @@ webmail/                    SvelteKit webmail app (adapter-node)
 
 1. Copy `.env.example` to `.env` and fill in the values. The defaults use domain `nano-cloud.cc` and hostname `mail.nano-cloud.cc`.
 2. Create a Forgejo OAuth2 application (user **Settings → Applications → Create OAuth2 Application**):
-   - Redirect URI: `<ORIGIN>/auth/callback` (the default `ORIGIN` is `http://mail.nano-cloud.cc:3000`, so use `http://mail.nano-cloud.cc:3000/auth/callback`)
+   - Redirect URI: `<ORIGIN>/auth/callback` (the default `ORIGIN` is `https://webmail.nano-cloud.cc`, so use `https://webmail.nano-cloud.cc/auth/callback`)
    - Copy the Client ID and Client Secret into `.env`.
 3. Generate a session secret: `openssl rand -hex 32`.
 4. Optional: provision mailboxes from Forgejo. Create a Forgejo site administrator access token with the `read:admin` scope and set `FORGEJO_ADMIN_TOKEN` in `.env` (see **Forgejo mailbox provisioning**). `MAIL_USERS` (default `postmaster`) lists extra static mailboxes that are always provisioned. Each mailbox name becomes `name@MAIL_DOMAIN`. Without `FORGEJO_ADMIN_TOKEN`, only the static `MAIL_USERS` mailboxes exist. The webmail accepts sign-in only for an active mailbox with an existing Maildir folder, so a Forgejo account without one is refused and cannot use an old or stray mail folder.
 5. Optional: set `CLOUDFLARE_API_TOKEN` in `.env` to let the container manage Cloudflare DNS records for `nano-cloud.cc` automatically (see **Cloudflare DNS automation**).
-6. Start the stack:
+6. Choose an HTTPS path for the webmail and set `ORIGIN` to its public HTTPS URL. The default `ORIGIN` is `https://webmail.nano-cloud.cc`. The included Cloudflare Tunnel is optional; set `CLOUDFLARE_TUNNEL_TOKEN` and start with its profile, or use a TLS reverse proxy (see **HTTPS for the webmail**). Do not expose port 3000 to the internet or sign in over plain HTTP.
+7. Start the stack:
 
 ```bash
 docker compose up -d --build
 ```
 
-The webmail UI is at `http://localhost:3000` (or your `ORIGIN`; the `.env.example` default is `http://mail.nano-cloud.cc:3000`).
+For the included Cloudflare Tunnel, start with its profile instead:
 
-Automatic Let's Encrypt issuance is enabled by default. It replaces the temporary self-signed fallback once `MAIL_HOSTNAME` resolves to this server and port 80 is reachable (see **Automatic TLS certificates (ACME)**). Mounted certificates in `/etc/smtpd/tls` are kept as they are.
+```bash
+docker compose --profile cloudflare-tunnel up -d --build
+```
+
+Compose publishes host port 3000 on `127.0.0.1` only by default (`NANOMAIL_PUBLISH_WEBMAIL=127.0.0.1:3000:3000`). Use the public HTTPS URL at `ORIGIN` to open the webmail. Port 3000 is only for local health checks and reverse-proxy or tunnel targets.
+
+Automatic Let's Encrypt issuance is enabled by default for OpenSMTPD mail TLS. It replaces the temporary self-signed fallback once `MAIL_HOSTNAME` resolves to this server and port 80 is reachable (see **Automatic TLS certificates (ACME)**). Mounted certificates in `/etc/smtpd/tls` are kept as they are. This certificate is separate from the webmail HTTPS path; see **HTTPS for the webmail**.
 
 > The container does not run with `privileged: true`. It gets only `CAP_SYS_ADMIN` for the loop mount, allows only the loop-control device (`10:237`) and loop block devices (major `7`) through the device cgroup, and sets `apparmor=unconfined` because Docker's default AppArmor profile blocks `mount` on AppArmor hosts (this option is a no-op on other hosts). The entrypoint creates the `/dev/loop*` nodes, removes them after mount, and drops `SYS_ADMIN` and `MKNOD` from the capability bounding set before it starts supervisord. The host kernel must support loop devices (`modprobe loop` if needed). Without loop mounts, change the entrypoint to use a plain directory and remove the `cap_add`, `security_opt` and `device_cgroup_rules` options.
 
@@ -72,9 +79,9 @@ Portainer cannot reliably build an image from a Git stack. Use `docker-compose.y
    - Alternatively, use **Web editor** or **Upload** with `docker-compose.yml`.
    - Use a **Docker Standalone** environment. Docker Swarm does not support `device_cgroup_rules`. An administrator must deploy the stack because it adds `SYS_ADMIN`, `apparmor=unconfined` and loop device rules.
 
-3. Set the environment variables. Copy `.env.example` to a local file, edit it, and use **Load variables from .env file** in Portainer, or enter the variables one by one. Set at least `MAIL_DOMAIN`, `MAIL_HOSTNAME`, `ORIGIN`, `SESSION_SECRET`, and the Forgejo OAuth values. Portainer does not read an ignored `.env` file from Git. Set `NANOMAIL_IMAGE` when you use a registry image.
+3. Set the environment variables. Copy `.env.example` to a local file, edit it, and use **Load variables from .env file** in Portainer, or enter the variables one by one. Set at least `MAIL_DOMAIN`, `MAIL_HOSTNAME`, `ORIGIN` (the public HTTPS URL), `SESSION_SECRET`, and the Forgejo OAuth values. Portainer does not read an ignored `.env` file from Git. Set `NANOMAIL_IMAGE` when you use a registry image. For the optional Cloudflare Tunnel, set `CLOUDFLARE_TUNNEL_TOKEN` and run a `cloudflared` container on the same Docker network; set the tunnel's public hostname service to `http://<NANOMAIL_CONTAINER_NAME>:3000`. See **HTTPS for the webmail**.
 
-4. Deploy the stack. Portainer shows the container health, logs and console. If you use the default ports, open `http://<host>:3000` (or your `ORIGIN`). To change a host port, set `NANOMAIL_PUBLISH_SMTP`, `NANOMAIL_PUBLISH_HTTP`, `NANOMAIL_PUBLISH_SMTPS`, `NANOMAIL_PUBLISH_SUBMISSION` or `NANOMAIL_PUBLISH_WEBMAIL` to another mapping, for example `NANOMAIL_PUBLISH_WEBMAIL=127.0.0.1:3000:3000`.
+4. Deploy the stack. Portainer shows the container health, logs and console. The webmail port is bound to `127.0.0.1:3000` by default and is not reachable from other hosts. Use the public HTTPS URL at `ORIGIN` (see **HTTPS for the webmail**). Do not publish port 3000 on a public interface. To change a host port, set `NANOMAIL_PUBLISH_SMTP`, `NANOMAIL_PUBLISH_HTTP`, `NANOMAIL_PUBLISH_SMTPS`, `NANOMAIL_PUBLISH_SUBMISSION` or `NANOMAIL_PUBLISH_WEBMAIL` to another mapping, for example `NANOMAIL_PUBLISH_WEBMAIL=127.0.0.1:3000:3000`.
 
 Notes:
 
@@ -133,7 +140,7 @@ docker compose exec mailserver node /usr/local/bin/forgejo-sync.mjs --once
 | 80 | HTTP-01 challenge for automatic TLS certificates (enabled by default) |
 | 587 | SMTP submission, STARTTLS required, password auth |
 | 465 | SMTPS submission, password auth |
-| 3000 | Svelte webmail UI |
+| 3000 | Svelte webmail UI, published on host `127.0.0.1` only by default; use HTTPS tunnel or proxy |
 
 Port 10025 (loopback only) is the internal relay the webmail uses to send mail through OpenSMTPD.
 
@@ -224,12 +231,12 @@ The DKIM value is read after the entrypoint creates the key, so the published re
 ```dotenv
 MAIL_DOMAIN=nano-cloud.cc
 MAIL_HOSTNAME=mail.nano-cloud.cc
-ORIGIN=http://mail.nano-cloud.cc:3000
+ORIGIN=https://webmail.nano-cloud.cc
 CLOUDFLARE_API_TOKEN=replace-with-cloudflare-api-token
 ```
 
 4. Start or restart the stack: `docker compose up -d --build`. The container detects the server public IPv4 address with Cloudflare's trace endpoint (or `api.ipify.org` as a fallback) and creates the records.
-5. Open the webmail at `http://mail.nano-cloud.cc:3000` and make sure the Forgejo OAuth redirect URI is `http://mail.nano-cloud.cc:3000/auth/callback`. Open TCP ports 25, 80, 465, 587 and 3000 on the host firewall and NAT. Port 80 is needed for ACME HTTP-01; port 3000 serves the webmail.
+5. Serve the webmail over HTTPS at `ORIGIN` (default `https://webmail.nano-cloud.cc`) and make sure the Forgejo OAuth redirect URI is `https://webmail.nano-cloud.cc/auth/callback` (see **HTTPS for the webmail**). Open TCP ports 25, 80, 465 and 587 on the host firewall and NAT. Port 80 is needed for ACME HTTP-01. Do not open port 3000; it binds to `127.0.0.1` only by default.
 6. Check the sync log:
 
 ```bash
@@ -252,7 +259,73 @@ docker compose exec mailserver node /usr/local/bin/cloudflare-dns.mjs --once
 - `CLOUDFLARE_ZONE_ID` skips the zone lookup. `CLOUDFLARE_TTL` sets the record TTL in seconds, or `1` for automatic (default 300).
 - `CLOUDFLARE_DNS_ENABLED=false` keeps the token in `.env` but stops DNS changes.
 - Cloudflare DNS cannot set reverse DNS (`PTR`). Set the `PTR` record for the server IP to `mail.nano-cloud.cc` at your hosting provider.
-- Keep `mail.nano-cloud.cc` **DNS-only** (proxy off). Cloudflare's HTTP proxy does not forward SMTP, and a proxied record breaks the ACME HTTP-01 challenge on port 80. To serve the webmail over HTTPS, put a TLS reverse proxy or Cloudflare Tunnel in front of port 3000, set `ORIGIN` to that HTTPS URL, and update the Forgejo OAuth redirect URI.
+- Keep `mail.nano-cloud.cc` **DNS-only** (proxy off). Cloudflare's HTTP proxy does not forward SMTP, and a proxied record breaks the ACME HTTP-01 challenge on port 80. Use a separate HTTPS hostname such as `webmail.nano-cloud.cc` for the webmail Cloudflare Tunnel or reverse proxy; see **HTTPS for the webmail**.
+
+## HTTPS for the webmail
+
+Serve the webmail over HTTPS so users do not send passwords or session cookies over plain HTTP. The SvelteKit app listens on port 3000 inside the `mailserver` container. Compose publishes this port on the host loopback address only by default (`NANOMAIL_PUBLISH_WEBMAIL=127.0.0.1:3000:3000`). Do not change the default to `3000:3000`, and do not open TCP port 3000 on the host firewall or router. If you need to change the mapping, keep the host address as `127.0.0.1`.
+
+Set `ORIGIN` to the public HTTPS URL of the webmail. It must match the Forgejo OAuth2 redirect URI `<ORIGIN>/auth/callback`. When `ORIGIN` starts with `https://`, NanoMail marks the session and OAuth cookies as `Secure`. The default in `.env.example` is `https://webmail.nano-cloud.cc`.
+
+### Option 1: Cloudflare Tunnel (included Compose service)
+
+The stack includes an optional `cloudflared` service in the `cloudflare-tunnel` profile. It opens an outbound connection to Cloudflare, so no inbound webmail port is needed. Cloudflare terminates HTTPS and sends requests to `http://mailserver:3000` over the Compose network.
+
+1. In Cloudflare Zero Trust, open **Networks → Tunnels → Create a tunnel**, select **Cloudflared**, and give it a name such as `nanomail-webmail`.
+2. Add a public hostname:
+   - Subdomain: `webmail`
+   - Domain: `nano-cloud.cc` (or your domain)
+   - Service: `HTTP`
+   - URL: `mailserver:3000`
+
+   Use a separate hostname such as `webmail.nano-cloud.cc`. Keep `mail.nano-cloud.cc` unchanged and DNS-only for SMTP and ACME.
+3. Copy the tunnel token into `.env`:
+
+```dotenv
+ORIGIN=https://webmail.nano-cloud.cc
+CLOUDFLARE_TUNNEL_TOKEN=replace-with-tunnel-token
+```
+
+4. Start the stack with the tunnel profile:
+
+```bash
+docker compose --profile cloudflare-tunnel up -d --build
+```
+
+5. Set the Forgejo OAuth2 application redirect URI to `https://webmail.nano-cloud.cc/auth/callback`.
+6. Open `https://webmail.nano-cloud.cc/login` and check that the browser shows a valid HTTPS certificate. Check the tunnel log with:
+
+```bash
+docker compose logs -f cloudflared
+```
+
+### Option 2: TLS reverse proxy
+
+You can also terminate HTTPS with a reverse proxy and forward to the webmail. The reverse proxy must forward to `http://127.0.0.1:3000` when it runs on the Docker host, or to `http://mailserver:3000` when it runs on the same Compose network. Keep `NANOMAIL_PUBLISH_WEBMAIL=127.0.0.1:3000:3000`; do not expose port 3000 directly.
+
+Set `ORIGIN` and the Forgejo OAuth redirect URI to the proxy URL, for example:
+
+```dotenv
+ORIGIN=https://webmail.example.com
+```
+
+Forgejo redirect URI: `https://webmail.example.com/auth/callback`.
+
+The proxy needs a trusted certificate for its hostname and must listen on port 443. If it runs on the same host as the mail container, do not let it conflict with the mail container's port 80 ACME challenge; use a separate proxy host, a DNS-01 certificate, or a different certificate workflow. Example nginx configuration:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name webmail.example.com;
+    ssl_certificate /etc/letsencrypt/live/webmail.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/webmail.example.com/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+```
 
 ## Mail storage (5 GB)
 
@@ -553,7 +626,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-Environment variables for the webmail: `ORIGIN`, `FORGEJO_URL`, `FORGEJO_CLIENT_ID`, `FORGEJO_CLIENT_SECRET`, `SESSION_SECRET`, `MAIL_DOMAIN`, `MAIL_USERS` (default `postmaster`; static names reserved from Forgejo mapping), `MAIL_VUSERS_FILE` (default `/etc/smtpd/vusers`, the OpenSMTPD mailbox table written by the entrypoint and `forgejo-sync`), `FORGEJO_MAILBOX_MAP` (default `/var/lib/mailserver/forgejo-mailboxes.json`, the owner map written by `forgejo-sync` and read by webmail OAuth), `MAILDIR_ROOT` (default `/var/mail/vmail`), `SMTP_HOST` (default `127.0.0.1`), `SMTP_PORT` (default `10025`), `MAIL_STORAGE_SIZE` (default `5G`), `MAIL_LOW_SPACE_PERCENT` (default `10`, the free-space warning threshold), `WEBMAIL_MAX_MESSAGE_SIZE` (default `25M`), `WEBMAIL_MAX_ATTACHMENT_SIZE` (default `10M`), `WEBMAIL_MAX_PARTS` (default `200`), `WEBMAIL_MAX_CONCURRENCY` (default `4`), `SENDER_LISTS_DIR` (default `/var/lib/rspamd-maps/user`, where the webmail writes `user-blacklist.map`, `user-greylist.map`, and `user-whitelist.map` with mailbox-scoped `mailbox|sender` entries), `RSPAMD_URL` (default `http://127.0.0.1:11334`, the RSPAMD controller used for spam and ham training). The `forgejo-sync` service also reads `FORGEJO_ADMIN_TOKEN` (optional), `FORGEJO_SYNC_INTERVAL` (default `300`), `FORGEJO_SYNC_ENABLED`, `FORGEJO_MAILBOX_MAP`, `MAILDIR_ROOT` and `MAIL_VUSERS_FILE`.
+Environment variables for the webmail: `ORIGIN` (the public HTTPS URL; it must match the Forgejo OAuth redirect URI), `FORGEJO_URL`, `FORGEJO_CLIENT_ID`, `FORGEJO_CLIENT_SECRET`, `SESSION_SECRET`, `MAIL_DOMAIN`, `MAIL_USERS` (default `postmaster`; static names reserved from Forgejo mapping), `MAIL_VUSERS_FILE` (default `/etc/smtpd/vusers`, the OpenSMTPD mailbox table written by the entrypoint and `forgejo-sync`), `FORGEJO_MAILBOX_MAP` (default `/var/lib/mailserver/forgejo-mailboxes.json`, the owner map written by `forgejo-sync` and read by webmail OAuth), `MAILDIR_ROOT` (default `/var/mail/vmail`), `SMTP_HOST` (default `127.0.0.1`), `SMTP_PORT` (default `10025`), `MAIL_STORAGE_SIZE` (default `5G`), `MAIL_LOW_SPACE_PERCENT` (default `10`, the free-space warning threshold), `WEBMAIL_MAX_MESSAGE_SIZE` (default `25M`), `WEBMAIL_MAX_ATTACHMENT_SIZE` (default `10M`), `WEBMAIL_MAX_PARTS` (default `200`), `WEBMAIL_MAX_CONCURRENCY` (default `4`), `SENDER_LISTS_DIR` (default `/var/lib/rspamd-maps/user`, where the webmail writes `user-blacklist.map`, `user-greylist.map`, and `user-whitelist.map` with mailbox-scoped `mailbox|sender` entries), `RSPAMD_URL` (default `http://127.0.0.1:11334`, the RSPAMD controller used for spam and ham training). The `forgejo-sync` service also reads `FORGEJO_ADMIN_TOKEN` (optional), `FORGEJO_SYNC_INTERVAL` (default `300`), `FORGEJO_SYNC_ENABLED`, `FORGEJO_MAILBOX_MAP`, `MAILDIR_ROOT` and `MAIL_VUSERS_FILE`.
 
 ## DNS and production notes
 
@@ -561,5 +634,5 @@ Environment variables for the webmail: `ORIGIN`, `FORGEJO_URL`, `FORGEJO_CLIENT_
 - For another DNS provider, or for manual records: point an `MX` record for `MAIL_DOMAIN` to `MAIL_HOSTNAME`, and an `A`/`AAAA` record for `MAIL_HOSTNAME` to the server.
 - Set `PTR` (reverse DNS) for the server IP to `MAIL_HOSTNAME`.
 - Publish `SPF`, `DKIM` and `DMARC` records for your domain. See **DKIM signing and DNS records** above.
-- Open ports 25, 465, 587 and 3000, plus port 80 for automatic TLS (ACME), which is enabled by default. If you disable ACME and use mounted certificates, port 80 is not required. Alternatively, put a TLS reverse proxy in front of 3000 and set `ORIGIN` to the HTTPS URL.
+- Open ports 25, 465, 587 and 80 for automatic SMTP TLS (ACME), which is enabled by default. Do not open port 3000; it binds to `127.0.0.1` by default. Serve the webmail over HTTPS with a Cloudflare Tunnel or TLS reverse proxy, and set `ORIGIN` and the Forgejo redirect URI to that HTTPS URL. See **HTTPS for the webmail**.
 - Check the terms of each DNS blocklist before using it in production.

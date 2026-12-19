@@ -1,5 +1,5 @@
 import { error, fail, redirect } from '@sveltejs/kit';
-import { senderAddress } from '$lib/format';
+import { senderAddress } from '#lib/format';
 import {
   deleteMessage,
   getMessage,
@@ -7,16 +7,16 @@ import {
   moveMessageToInbox,
   moveMessageToJunk,
   readMessageRaw
-} from '$lib/server/mail';
-import { trainMessage } from '$lib/server/rspamd';
+} from '#lib/server/mail';
+import { trainMessage } from '#lib/server/rspamd';
 import {
   getSenderList,
   isSenderList,
   normalizeSenderAddress,
   setSenderList,
   type SenderList
-} from '$lib/server/senderLists';
-import type { MailFolder } from '$lib/types';
+} from '#lib/server/senderLists';
+import type { MailFolder } from '#lib/types';
 import type { Actions, PageServerLoad } from './$types';
 
 function folderOf(url: URL): MailFolder {

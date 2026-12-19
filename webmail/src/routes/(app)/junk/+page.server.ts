@@ -1,5 +1,5 @@
 import { fail, redirect } from '@sveltejs/kit';
-import { listMessages, moveMessageToInbox } from '$lib/server/mail';
+import { listMessages, moveMessageToInbox } from '#lib/server/mail';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals }) => {

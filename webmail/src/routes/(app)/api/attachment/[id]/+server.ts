@@ -1,6 +1,6 @@
 import { error } from '@sveltejs/kit';
-import { getAttachment, MailLimitError } from '$lib/server/mail';
-import type { MailFolder } from '$lib/types';
+import { getAttachment, MailLimitError } from '#lib/server/mail';
+import type { MailFolder } from '#lib/types';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ locals, params, url }) => {

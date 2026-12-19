@@ -1,6 +1,6 @@
 <script lang="ts">
-  import type { MailFolder, MailSummary } from '$lib/types';
-  import { avatarHue, initials, senderName, shortDate } from '$lib/format';
+  import type { MailFolder, MailSummary } from '#lib/types';
+  import { avatarHue, initials, senderName, shortDate } from '#lib/format';
 
   interface Props {
     messages: MailSummary[];

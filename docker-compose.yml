@@ -26,7 +26,7 @@ services:
       - "${NANOMAIL_PUBLISH_HTTP:-80:80}"         # HTTP-01 challenge for automatic TLS certificates (enabled by default)
       - "${NANOMAIL_PUBLISH_SMTPS:-465:465}"      # SMTPS submission (authenticated)
       - "${NANOMAIL_PUBLISH_SUBMISSION:-587:587}" # SMTP submission with STARTTLS (authenticated)
-      - "${NANOMAIL_PUBLISH_WEBMAIL:-3000:3000}"  # Svelte webmail UI
+      - "${NANOMAIL_PUBLISH_WEBMAIL:-127.0.0.1:3000:3000}" # Svelte webmail UI (loopback only; use HTTPS tunnel or proxy)
     environment:
       MAIL_DOMAIN: ${MAIL_DOMAIN:-nano-cloud.cc}
       MAIL_HOSTNAME: ${MAIL_HOSTNAME:-mail.nano-cloud.cc}
@@ -48,7 +48,8 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:-}
       ACME_SERVER: ${ACME_SERVER:-letsencrypt}
       ACME_CHECK_INTERVAL: ${ACME_CHECK_INTERVAL:-43200}
-      ORIGIN: ${ORIGIN:-http://mail.nano-cloud.cc:3000}
+      # Public HTTPS URL of the webmail UI. Must match the Forgejo OAuth redirect URI.
+      ORIGIN: ${ORIGIN:-https://webmail.nano-cloud.cc}
       FORGEJO_URL: ${FORGEJO_URL:-}
       FORGEJO_CLIENT_ID: ${FORGEJO_CLIENT_ID:-}
       FORGEJO_CLIENT_SECRET: ${FORGEJO_CLIENT_SECRET:-}
@@ -85,6 +86,18 @@ services:
       - dkimkeys:/var/lib/rspamd/dkim
       # RSPAMD sender maps, including the user lists from the webmail.
       - rspamdmaps:/var/lib/rspamd-maps
+
+  cloudflared:
+    image: ${NANOMAIL_CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    container_name: ${NANOMAIL_CLOUDFLARED_CONTAINER_NAME:-nanomail-cloudflared}
+    restart: unless-stopped
+    profiles:
+      - cloudflare-tunnel
+    depends_on:
+      - mailserver
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
 
 volumes:
   mailstore:

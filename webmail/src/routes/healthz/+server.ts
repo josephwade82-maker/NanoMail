@@ -1,7 +1,7 @@
 import { json } from '@sveltejs/kit';
 import fs from 'node:fs/promises';
 import net from 'node:net';
-import { maildirRoot } from '$lib/server/config';
+import { maildirRoot } from '#lib/server/config';
 import type { RequestHandler } from './$types';
 
 const TIMEOUT_MS = 2500;

@@ -6,8 +6,8 @@
     initials,
     senderAddress,
     senderName
-  } from '$lib/format';
-  import { withBlockedRemoteImages } from '$lib/html';
+  } from '#lib/format';
+  import { withBlockedRemoteImages } from '#lib/html';
   import type { PageProps } from './$types';
 
   let { data, form }: PageProps = $props();

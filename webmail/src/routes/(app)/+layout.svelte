@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { avatarHue, formatBytes, initials } from '$lib/format';
+  import { avatarHue, formatBytes, initials } from '#lib/format';
   import type { LayoutProps } from './$types';
 
   let { data, children }: LayoutProps = $props();

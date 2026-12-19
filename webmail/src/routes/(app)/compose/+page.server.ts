@@ -1,6 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
-import { mailboxExists, saveToSent } from '$lib/server/mail';
-import { parseAddressList, sendMail } from '$lib/server/smtp';
+import { mailboxExists, saveToSent } from '#lib/server/mail';
+import { parseAddressList, sendMail } from '#lib/server/smtp';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = ({ locals, url }) => {

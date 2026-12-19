@@ -1,19 +1,19 @@
 import { redirect } from '@sveltejs/kit';
-import { isConfiguredMailbox, mailDomain } from '$lib/server/config';
-import { normalizeForgejoUserId } from '$lib/server/forgejoMailboxMap.mjs';
-import { mailboxExists } from '$lib/server/mail';
+import { isConfiguredMailbox, mailDomain } from '#lib/server/config';
+import { normalizeForgejoUserId } from '#lib/server/forgejoMailboxMap.mjs';
+import { mailboxExists } from '#lib/server/mail';
 import {
   exchangeCode,
   fetchForgejoUser,
   lookupMailboxForUser,
   type ForgejoUser
-} from '$lib/server/oauth';
+} from '#lib/server/oauth';
 import {
   SESSION_COOKIE,
   createSessionToken,
   sessionCookieOptions
-} from '$lib/server/session';
-import type { SessionUser } from '$lib/types';
+} from '#lib/server/session';
+import type { SessionUser } from '#lib/types';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ url, cookies }) => {

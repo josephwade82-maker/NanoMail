@@ -127,7 +127,7 @@ before(async () => {
     appType: 'custom',
     logLevel: 'error',
     optimizeDeps: { noDiscovery: true },
-    resolve: { alias: { $lib: path.join(WEBMAIL_ROOT, 'src/lib') } },
+    resolve: { alias: { '#lib': path.join(WEBMAIL_ROOT, 'src/lib') } },
     plugins: [
       {
         name: 'nanomail-test-env',

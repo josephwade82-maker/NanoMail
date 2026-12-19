@@ -1,7 +1,7 @@
 import { redirect } from '@sveltejs/kit';
-import { oauthConfigured } from '$lib/server/config';
-import { authorizeUrl, pkceChallenge, randomToken } from '$lib/server/oauth';
-import { sessionCookieOptions } from '$lib/server/session';
+import { oauthConfigured } from '#lib/server/config';
+import { authorizeUrl, pkceChallenge, randomToken } from '#lib/server/oauth';
+import { sessionCookieOptions } from '#lib/server/session';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = ({ cookies }) => {

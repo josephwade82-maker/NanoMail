@@ -1,0 +1,168 @@
+name: Scheduled image scan
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Rebuild and scan published image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      issues: write
+    env:
+      ISSUE_TITLE: 'Scheduled image scan: fixable HIGH or CRITICAL findings'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build fresh image
+        run: docker build --pull --no-cache --tag nanomail:rebuild .
+
+      - name: Pull published image
+        run: |
+          set -euo pipefail
+          if ! docker pull "$IMAGE:latest"; then
+            echo "::error::Could not pull the published image $IMAGE:latest." >&2
+            exit 1
+          fi
+          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:latest" \
+            | awk -v prefix="$IMAGE@" 'index($0, prefix) == 1 { print; exit }')
+          if [ -z "$digest" ]; then
+            echo "::error::Could not read the digest of the published image $IMAGE:latest." >&2
+            exit 1
+          fi
+          docker tag "$IMAGE:latest" nanomail:published
+          echo "PUBLISHED_REF=$digest" >> "$GITHUB_ENV"
+
+      - name: Scan published image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        with:
+          image-ref: nanomail:published
+          format: json
+          output: published-trivy.json
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Scan fresh rebuild
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        with:
+          image-ref: nanomail:rebuild
+          format: json
+          output: rebuilt-trivy.json
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Generate scan report
+        id: report
+        run: |
+          set -euo pipefail
+
+          count_findings() {
+            jq '
+              [.Results[]? | .Vulnerabilities[]? | select((.FixedVersion // "") != "")]
+              | unique_by([.PkgName, .InstalledVersion, .VulnerabilityID])
+              | length
+            ' "$1"
+          }
+
+          table_findings() {
+            jq -r '
+              [.Results[]? | .Vulnerabilities[]? | select((.FixedVersion // "") != "")]
+              | unique_by([.PkgName, .InstalledVersion, .VulnerabilityID])
+              | sort_by([.PkgName, .VulnerabilityID])
+              | "| Package | Installed | Fixed | Severity | Vulnerability |",
+                "| --- | --- | --- | --- | --- |",
+                (.[] | "| `\(.PkgName)` | `\(.InstalledVersion)` | `\(.FixedVersion)` | \(.Severity) | \(.VulnerabilityID) |")
+            ' "$1"
+          }
+
+          published_count=$(count_findings published-trivy.json)
+          rebuilt_count=$(count_findings rebuilt-trivy.json)
+          echo "published_count=$published_count" >> "$GITHUB_OUTPUT"
+
+          table_findings published-trivy.json > published-findings.md
+          table_findings rebuilt-trivy.json > rebuilt-findings.md
+
+          echo "Published image: $published_count fixable HIGH or CRITICAL finding(s)."
+          echo "Fresh rebuild: $rebuilt_count fixable HIGH or CRITICAL finding(s)."
+
+          {
+            echo "## Scheduled image scan"
+            echo
+            echo "The scheduled scan found **$published_count** HIGH or CRITICAL finding(s) with a fixed version available in the published image."
+            echo
+            echo "- Published image: \`$PUBLISHED_REF\`"
+            echo "- Fresh rebuild: local image from \`$GITHUB_SHA\`, built with current Alpine packages and not published"
+            echo "- Scan time: $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "### Published image findings"
+            echo
+            cat published-findings.md
+            echo
+            echo "### Fresh rebuild"
+            echo
+            if [ "$rebuilt_count" -eq 0 ]; then
+              echo "The fresh rebuild has no fixable HIGH or CRITICAL findings. Publish a new image from the default branch to replace the vulnerable published image."
+            else
+              echo "The fresh rebuild still has **$rebuilt_count** fixable HIGH or CRITICAL finding(s):"
+              echo
+              cat rebuilt-findings.md
+              echo
+              echo "The Alpine package repositories may not contain the fixes yet. Check the listed vulnerabilities before publishing a new image."
+            fi
+            echo
+            echo "_This issue is maintained by the scheduled image scan workflow. The workflow updates this issue on each run and closes it when the published image has no fixable HIGH or CRITICAL findings._"
+          } > issue-body.md
+
+      - name: Open or update issue
+        if: steps.report.outputs.published_count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          issue_number=$(gh issue list --state open --limit 100 --search "\"$ISSUE_TITLE\" in:title" --json number,title \
+            | jq -r --arg title "$ISSUE_TITLE" 'first(.[] | select(.title == $title) | .number) // empty')
+
+          if [ -n "$issue_number" ]; then
+            if [ "$(gh issue view "$issue_number" --json body --jq .body)" != "$(cat issue-body.md)" ]; then
+              gh issue edit "$issue_number" --body-file issue-body.md
+            fi
+            echo "Updated existing issue #$issue_number."
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file issue-body.md
+          fi
+
+      - name: Close resolved issue
+        if: steps.report.outputs.published_count == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          issue_number=$(gh issue list --state open --limit 100 --search "\"$ISSUE_TITLE\" in:title" --json number,title \
+            | jq -r --arg title "$ISSUE_TITLE" 'first(.[] | select(.title == $title) | .number) // empty')
+
+          if [ -n "$issue_number" ]; then
+            gh issue close "$issue_number" --comment "The scheduled image scan at $(date -u '+%Y-%m-%d %H:%M UTC') found no fixable HIGH or CRITICAL findings in the published image."
+            echo "Closed resolved issue #$issue_number."
+          else
+            echo "No fixable HIGH or CRITICAL findings in the published image."
+          fi

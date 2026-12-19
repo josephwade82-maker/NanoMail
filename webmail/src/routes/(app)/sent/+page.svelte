@@ -29,7 +29,5 @@
     pageSize={data.pageSize}
     total={data.total}
     totalPages={data.totalPages}
-    hasNewer={data.hasNewer}
-    hasOlder={data.hasOlder}
   />
 </div>

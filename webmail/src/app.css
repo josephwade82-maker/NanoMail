@@ -1787,14 +1787,6 @@ textarea.field {
   white-space: nowrap;
 }
 
-.settings-foot {
-  margin: 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--faint);
-}
-
 @media (max-width: 860px) {
   .settings-panel {
     left: 12px;

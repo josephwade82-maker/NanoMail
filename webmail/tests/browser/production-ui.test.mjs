@@ -51,11 +51,7 @@ async function newPage({
   const context = await browser.newContext({ viewport });
   if (storedTheme) {
     await context.addInitScript((value) => {
-      try {
-        window.localStorage.setItem('nanomail-theme', value);
-      } catch {
-        // Ignore blocked storage in the test browser.
-      }
+      window.localStorage.setItem('nanomail-theme', value);
     }, storedTheme);
   }
   if (authenticated) {
@@ -517,15 +513,13 @@ test('theme picker restores a saved theme on load', { timeout: 45000 }, async ()
         theme: root.dataset.theme ?? '',
         background: style.getPropertyValue('--bg').trim().toLowerCase(),
         colorScheme: style.colorScheme,
-        stored: localStorage.getItem('nanomail-theme'),
-        themeColor: document.querySelector('meta[name="theme-color"]')?.getAttribute('content')
+        stored: localStorage.getItem('nanomail-theme')
       };
     });
     assert.equal(restored.theme, 'aero');
     assert.equal(restored.background, '#061426');
     assert.match(restored.colorScheme, /dark/);
     assert.equal(restored.stored, 'aero');
-    assert.equal(restored.themeColor, '#061426');
 
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('dialog', { name: 'Settings' }).waitFor();
@@ -534,6 +528,20 @@ test('theme picker restores a saved theme on load', { timeout: 45000 }, async ()
     await aero.getByText('Current', { exact: true }).waitFor();
   } finally {
     await context.close();
+  }
+
+  const signedOut = await newPage({ storedTheme: 'aero' });
+  try {
+    await signedOut.page.goto(`${baseUrl}/login`, { waitUntil: 'networkidle' });
+    await signedOut.page.waitForFunction(
+      () => document.querySelector('meta[name="theme-color"]')?.getAttribute('content') === '#061426'
+    );
+    assert.equal(
+      await signedOut.page.evaluate(() => document.documentElement.dataset.theme),
+      'aero'
+    );
+  } finally {
+    await signedOut.context.close();
   }
 });
 
@@ -566,10 +574,6 @@ test('theme picker saves the chosen theme after reload', { timeout: 45000 }, asy
     );
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'candy');
     assert.equal(await page.evaluate(() => localStorage.getItem('nanomail-theme')), 'candy');
-    assert.equal(
-      await page.locator('meta[name="theme-color"]').getAttribute('content'),
-      '#34105e'
-    );
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     const candyAfterReload = page.locator('.theme-option').filter({ hasText: 'CandyCrush Gloss' });
     assert.equal(await candyAfterReload.locator('input[type="radio"]').isChecked(), true);

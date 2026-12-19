@@ -28,8 +28,6 @@ export interface MailboxPage {
   page: number;
   pageSize: number;
   totalPages: number;
-  hasNewer: boolean;
-  hasOlder: boolean;
 }
 
 export interface MailAttachment {

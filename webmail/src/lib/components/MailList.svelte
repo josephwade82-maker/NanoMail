@@ -11,8 +11,6 @@
     pageSize: number;
     total: number;
     totalPages: number;
-    hasNewer: boolean;
-    hasOlder: boolean;
   }
 
   let {
@@ -23,9 +21,7 @@
     page,
     pageSize,
     total,
-    totalPages,
-    hasNewer,
-    hasOlder
+    totalPages
   }: Props = $props();
 
   const basePath = $derived(folder === 'sent' ? '/sent' : folder === 'junk' ? '/junk' : '/inbox');
@@ -82,12 +78,12 @@
     <nav class="pager" aria-label="Message pages">
       <p class="pager-info">Showing {rangeStart}–{rangeEnd} of {total}</p>
       <div class="pager-actions">
-        {#if hasNewer}
+        {#if page > 1}
           <a class="btn btn-small" href={newerHref} rel="prev">
             <span aria-hidden="true">←</span> Newer
           </a>
         {/if}
-        {#if hasOlder}
+        {#if page < totalPages}
           <a class="btn btn-small btn-primary" href={olderHref} rel="next">
             Load older <span aria-hidden="true">→</span>
           </a>

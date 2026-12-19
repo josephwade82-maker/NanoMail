@@ -14,7 +14,6 @@
 
   onMount(() => {
     theme = readStoredTheme();
-    applyTheme(theme);
   });
 
   function chooseTheme(id: ThemeId) {

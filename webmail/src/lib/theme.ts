@@ -1,4 +1,4 @@
-export const THEME_STORAGE_KEY = 'nanomail-theme';
+const THEME_STORAGE_KEY = 'nanomail-theme';
 
 export const THEMES = [
   {
@@ -31,7 +31,7 @@ export type ThemeId = (typeof THEMES)[number]['id'];
 
 const THEME_IDS = new Set<string>(THEMES.map((theme) => theme.id));
 
-export function isThemeId(value: unknown): value is ThemeId {
+function isThemeId(value: unknown): value is ThemeId {
   return typeof value === 'string' && THEME_IDS.has(value);
 }
 

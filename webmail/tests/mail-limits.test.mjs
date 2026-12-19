@@ -338,8 +338,6 @@ test('mailbox pages reach messages past the 300 cap and report the real total', 
   assert.equal(page1.pageSize, 300);
   assert.equal(page1.totalPages, 3);
   assert.equal(page1.messages.length, 300);
-  assert.equal(page1.hasNewer, false);
-  assert.equal(page1.hasOlder, true);
   assert.equal(page1.messages[0].id, 'page-649');
   assert.equal(page1.messages[299].id, 'page-350');
 
@@ -347,16 +345,12 @@ test('mailbox pages reach messages past the 300 cap and report the real total', 
   assert.equal(page2.page, 2);
   assert.equal(page2.totalPages, 3);
   assert.equal(page2.messages.length, 300);
-  assert.equal(page2.hasNewer, true);
-  assert.equal(page2.hasOlder, true);
   assert.equal(page2.messages[0].id, 'page-349');
   assert.equal(page2.messages[299].id, 'page-050');
 
   assert.equal(page3.total, total);
   assert.equal(page3.page, 3);
   assert.equal(page3.messages.length, 50);
-  assert.equal(page3.hasNewer, true);
-  assert.equal(page3.hasOlder, false);
   assert.equal(page3.messages[0].id, 'page-049');
   assert.equal(page3.messages[49].id, 'page-000');
 
@@ -379,7 +373,6 @@ test('mailbox pages reach messages past the 300 cap and report the real total', 
   assert.equal(loadedPage2.unread, total);
   assert.equal(loadedPage2.page, 2);
   assert.equal(loadedPage2.totalPages, 3);
-  assert.equal(loadedPage2.hasOlder, true);
   assert.equal(loadedPage2.messages[0].id, 'page-349');
 
   assert.equal(mail.parsePageParam(null), 1);

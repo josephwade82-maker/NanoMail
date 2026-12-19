@@ -803,9 +803,7 @@ export async function listMailboxPage(
     unread: totalUnread,
     page,
     pageSize: LIST_LIMIT,
-    totalPages,
-    hasNewer: page > 1,
-    hasOlder: page < totalPages
+    totalPages
   };
 }
 

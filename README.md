@@ -343,11 +343,12 @@ Mail is stored in Maildir format:
 
 ## Backup and restore
 
-The backup script saves three data sets in one gzip-compressed tar archive:
+The backup script saves these data sets in one gzip-compressed tar archive:
 
 - the mail filesystem (`/var/mail/vmail`), with all mailboxes and folders;
 - the DKIM keys and DNS record files (`/var/lib/rspamd/dkim`);
-- the sender maps (`/var/lib/rspamd-maps`, including the user lists from the webmail).
+- the sender maps (`/var/lib/rspamd-maps`, including the user lists from the webmail);
+- the Forgejo mailbox owner map (`/var/lib/mailserver/forgejo-mailboxes.json`, or `FORGEJO_MAILBOX_MAP` when set), when the file exists.
 
 Redis data (greylist state and Bayes training), TLS certificates, SMTP credentials and configuration are not in the archive. The archive contains private keys and mail, so keep it private and store it in a safe place.
 
@@ -373,7 +374,13 @@ Restore from an archive:
 ./scripts/backup-restore.sh restore - < nanomail-backup.tar.gz
 ```
 
-The restore command accepts a file or reads an archive from stdin. It checks the archive paths and file types first and rejects symlinks, hard links and special files. It extracts into a private staging directory, then stops OpenSMTPD, webmail, Forgejo sync, RSPAMD and the map updater only after extraction succeeds. It replaces `/var/mail/vmail`, `/var/lib/rspamd/dkim` and `/var/lib/rspamd-maps`, restores their owners and permissions, and starts the services again. Restore overwrites the current mail files, DKIM keys and sender maps. If validation or extraction fails, the current data stays unchanged. To restore only mail, or only one of the other data sets, extract the archive manually with `tar` from the repository root; the archive stores paths relative to `/` (for example `var/mail/vmail/<user>/...`).
+The restore command accepts a file or reads an archive from stdin. It checks the archive paths and file types first and rejects symlinks, hard links and special files. `validate` checks an archive without changing data and reads stdin once:
+
+```bash
+docker compose exec -T mailserver /usr/local/bin/backup-restore.sh validate - < nanomail-backup.tar.gz
+```
+
+It extracts into a private staging directory, prepares the restored data on each target filesystem, then stops OpenSMTPD, webmail, Forgejo sync, RSPAMD and the map updater only after preparation succeeds. It swaps in the restored mail files, DKIM keys, sender maps and mailbox owner map while keeping the previous data aside. If any swap step fails, it restores the previous data and starts the services again. After a successful swap, it removes the old backups, restores owners and permissions, and starts the services. Restore overwrites the current mail files, DKIM keys, sender maps and, when the archive contains it, the mailbox owner map. Older archives without a mailbox owner map leave the current owner map unchanged. If validation, extraction or preparation fails, the current data stays unchanged. To restore only mail, or only one of the other data sets, extract the archive manually with `tar` from the repository root; the archive stores paths relative to `/` (for example `var/mail/vmail/<user>/...`).
 
 The script is also installed in the container as `/usr/local/bin/backup-restore.sh`. `docker compose exec mailserver /usr/local/bin/backup-restore.sh --help` shows the options for container-local use.
 

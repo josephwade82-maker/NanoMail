@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import * as env from '$app/env/private';
+import { parseSizeBytes } from '../size';
 import { parseStaticLocals } from './forgejoMailboxMap.mjs';
 
 function trimSlash(url: string): string {
@@ -104,13 +105,7 @@ export function smtpPort(): number {
 }
 
 function parseSize(value: string, fallback = 5 * 1024 ** 3): number {
-  const match = /^(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?$/i.exec(value.trim());
-  if (!match) return fallback;
-  const num = Number(match[1]);
-  const unit = match[2].toLowerCase();
-  const power = { '': 0, k: 1, m: 2, g: 3, t: 4 }[unit] ?? 3;
-  const bytes = Math.floor(num * 1024 ** power);
-  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : fallback;
+  return parseSizeBytes(value) ?? fallback;
 }
 
 function positiveInt(value: string, fallback: number): number {

@@ -37,7 +37,8 @@ function tcpCheck(port: number, payload: string | undefined, done: (data: string
 
 async function checkWebmail(): Promise<string | null> {
   try {
-    const res = await fetch('http://127.0.0.1:3000/login', {
+    const port = process.env.PORT || '3000';
+    const res = await fetch(`http://127.0.0.1:${port}/login`, {
       signal: AbortSignal.timeout(TIMEOUT_MS)
     });
     const html = await res.text();

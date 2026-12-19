@@ -1,8 +1,8 @@
 import { defineEnvVars } from '@sveltejs/kit/env';
+import { parseSizeBytes, SIZE_PATTERN } from './lib/size';
 
 const optionalString = (value: string | undefined) => value ?? '';
 const HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-const SIZE_RE = /^\d+(?:\.\d+)?\s*[kmgt]?i?b?$/i;
 
 function trimmed(value: string | undefined): string {
   return (value ?? '').trim();
@@ -23,14 +23,17 @@ function parseHttpUrl(value: string, name: string): URL {
 
 function isLocalhost(hostname: string): boolean {
   const host = hostname.toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
 }
 
 function optionalUrl(name: string) {
   return (value: string | undefined) => {
     const raw = trimmed(value);
     if (!raw) return '';
-    parseHttpUrl(raw, name);
+    const url = parseHttpUrl(raw, name);
+    if (url.username || url.password || url.search || url.hash) {
+      throw new Error(`${name} must not include credentials, a query, or a fragment`);
+    }
     return raw;
   };
 }
@@ -39,6 +42,15 @@ function optionalOrigin(value: string | undefined): string {
   const raw = trimmed(value);
   if (!raw) return '';
   const url = parseHttpUrl(raw, 'ORIGIN');
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    (url.pathname !== '/' && url.pathname !== '')
+  ) {
+    throw new Error('ORIGIN must be just scheme, host and optional port');
+  }
   if (url.protocol !== 'https:' && !isLocalhost(url.hostname)) {
     throw new Error('ORIGIN must use HTTPS unless it points to localhost');
   }
@@ -65,37 +77,42 @@ function optionalSize(name: string) {
   return (value: string | undefined) => {
     const raw = trimmed(value);
     if (!raw) return '';
-    if (!SIZE_RE.test(raw)) throw new Error(`${name} must be a valid size such as 25M or 5G`);
-    const amount = Number(/^\d+(?:\.\d+)?/.exec(raw)?.[0]);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw new Error(`${name} must be greater than zero`);
+    if (!SIZE_PATTERN.test(raw)) throw new Error(`${name} must be a valid size such as 25M or 5G`);
+    if (parseSizeBytes(raw) === null) {
+      throw new Error(`${name} must be greater than zero and not too large`);
+    }
+    return raw;
+  };
+}
+
+function optionalInteger(name: string, min: number, max: number, message: string) {
+  return (value: string | undefined) => {
+    const raw = trimmed(value);
+    if (!raw) return '';
+    const parsed = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+      throw new Error(message);
     }
     return raw;
   };
 }
 
 function optionalPositiveInteger(name: string) {
-  return (value: string | undefined) => {
-    const raw = trimmed(value);
-    if (!raw) return '';
-    const parsed = Number(raw);
-    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1) {
-      throw new Error(`${name} must be a positive integer`);
-    }
-    return raw;
-  };
+  return optionalInteger(
+    name,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    `${name} must be a positive integer`
+  );
 }
 
 function optionalIntegerInRange(name: string, min: number, max: number) {
-  return (value: string | undefined) => {
-    const raw = trimmed(value);
-    if (!raw) return '';
-    const parsed = Number(raw);
-    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
-      throw new Error(`${name} must be an integer between ${min} and ${max}`);
-    }
-    return raw;
-  };
+  return optionalInteger(
+    name,
+    min,
+    max,
+    `${name} must be an integer between ${min} and ${max}`
+  );
 }
 
 export const variables = defineEnvVars({

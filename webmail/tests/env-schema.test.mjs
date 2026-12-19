@@ -73,16 +73,29 @@ test('ORIGIN requires a valid URL and HTTPS except for localhost', () => {
   expectIssue('ORIGIN', 'http://localhost.evil.example', /HTTPS/);
   expectIssue('ORIGIN', 'not-a-url', /valid URL/);
   expectIssue('ORIGIN', 'ftp://webmail.nano-cloud.cc', /http:\/\/ or https:\/\//);
+  for (const value of [
+    'https://webmail.nano-cloud.cc/foo',
+    'https://webmail.nano-cloud.cc?x=1',
+    'https://webmail.nano-cloud.cc#frag',
+    'https://user:pass@webmail.nano-cloud.cc'
+  ]) {
+    expectIssue('ORIGIN', value, /scheme, host and optional port/);
+  }
 });
 
 test('URL and hostname values are validated', () => {
   assert.equal(parse('FORGEJO_URL', 'https://git.example.com'), 'https://git.example.com');
+  assert.equal(parse('FORGEJO_URL', 'https://git.example.com/forgejo'), 'https://git.example.com/forgejo');
   assert.equal(parse('FORGEJO_URL', 'http://localhost:3000'), 'http://localhost:3000');
   expectIssue('FORGEJO_URL', 'not-a-url', /valid URL/);
   expectIssue('FORGEJO_URL', 'ftp://git.example.com', /http:\/\/ or https:\/\//);
+  expectIssue('FORGEJO_URL', 'https://user:pass@git.example.com', /credentials, a query, or a fragment/);
+  expectIssue('FORGEJO_URL', 'https://git.example.com?foo=1', /credentials, a query, or a fragment/);
+  expectIssue('FORGEJO_URL', 'https://git.example.com#frag', /credentials, a query, or a fragment/);
 
   assert.equal(parse('RSPAMD_URL', 'http://127.0.0.1:11334'), 'http://127.0.0.1:11334');
   expectIssue('RSPAMD_URL', 'not-a-url', /valid URL/);
+  expectIssue('RSPAMD_URL', 'http://127.0.0.1:11334?x=1', /credentials, a query, or a fragment/);
 
   assert.equal(parse('MAIL_DOMAIN', 'nano-cloud.cc'), 'nano-cloud.cc');
   assert.equal(parse('MAIL_DOMAIN', 'localhost'), 'localhost');
@@ -109,8 +122,12 @@ test('ports and resource limits are validated', () => {
   assert.equal(parse('MAIL_STORAGE_SIZE', '5G'), '5G');
   assert.equal(parse('MAIL_STORAGE_SIZE', '1.5GiB'), '1.5GiB');
   expectIssue('MAIL_STORAGE_SIZE', '0', /greater than zero/);
+  expectIssue('MAIL_STORAGE_SIZE', '0.5B', /greater than zero/);
+  expectIssue('MAIL_STORAGE_SIZE', '999999999999999999999T', /too large/);
   expectIssue('MAIL_STORAGE_SIZE', '-1G', /valid size/);
   expectIssue('MAIL_STORAGE_SIZE', 'lots', /valid size/);
+  expectIssue('MAIL_STORAGE_SIZE', '5ki', /valid size/);
+  expectIssue('MAIL_STORAGE_SIZE', '5i', /valid size/);
 
   assert.equal(parse('WEBMAIL_MAX_MESSAGE_SIZE', '25M'), '25M');
   expectIssue('WEBMAIL_MAX_MESSAGE_SIZE', 'bogus', /valid size/);

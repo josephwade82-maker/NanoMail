@@ -1,57 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { freePort, stopProcess, waitFor } from '../process-helpers.mjs';
 
 const WEBMAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SESSION_SECRET = 'production-smoke-test-session-secret-0123456789';
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => resolve(port));
-    });
+test('production server rejects invalid runtime env at startup', { timeout: 30000 }, async () => {
+  await fs.access(path.join(WEBMAIL_ROOT, 'build/index.js'));
+  const result = spawnSync(process.execPath, ['build'], {
+    cwd: WEBMAIL_ROOT,
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: String(await freePort()),
+      ORIGIN: 'http://webmail.smoke.example',
+      MAIL_DOMAIN: 'smoke.example.com',
+      MAILDIR_ROOT: os.tmpdir()
+    },
+    encoding: 'utf8',
+    timeout: 10000
   });
-}
-
-async function waitFor(check, timeoutMs, label, getLog = () => '') {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = '';
-  while (Date.now() < deadline) {
-    try {
-      if (await check()) return;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      if (lastError.startsWith('FATAL: ')) break;
-    }
-    await sleep(150);
-  }
-  throw new Error(
-    `Timed out waiting for ${label}${lastError ? `: ${lastError}` : ''}${getLog() ? `\n${getLog()}` : ''}`
-  );
-}
-
-async function stopProcess(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  child.kill('SIGTERM');
-  await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(3000)]);
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill('SIGKILL');
-    await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(1000)]);
-  }
-}
+  const output = `${result.stdout}\n${result.stderr}`;
+  assert.equal(result.error, undefined, `startup check failed: ${result.error?.message}\n${output}`);
+  assert.notEqual(result.status, 0, `expected invalid ORIGIN to stop startup:\n${output}`);
+  assert.match(output, /ORIGIN must use HTTPS/);
+});
 
 test(
   'production server reads runtime env values on /login and /healthz',
@@ -63,17 +41,7 @@ test(
     try {
       await fs.access(path.join(WEBMAIL_ROOT, 'build/index.js'));
       const maildirRoot = path.join(root, 'maildir');
-      const vusersFile = path.join(root, 'vusers');
-      const ownerMapFile = path.join(root, 'forgejo-mailboxes.json');
-      const senderListsDir = path.join(root, 'maps');
       await fs.mkdir(path.join(maildirRoot, 'alice', 'new'), { recursive: true });
-      await fs.mkdir(path.join(maildirRoot, 'alice', 'cur'), { recursive: true });
-      await fs.writeFile(vusersFile, 'alice@smoke.example.com\tvmail\n');
-      await fs.writeFile(
-        ownerMapFile,
-        JSON.stringify({ version: 1, owners: { 1: 'alice' } })
-      );
-      await fs.mkdir(senderListsDir, { recursive: true });
 
       const appPort = await freePort();
       const baseUrl = `http://127.0.0.1:${appPort}`;
@@ -88,17 +56,11 @@ test(
           PORT: String(appPort),
           ORIGIN: baseUrl,
           MAIL_DOMAIN: 'smoke.example.com',
-          MAIL_HOSTNAME: 'mail.smoke.example.com',
-          MAIL_USERS: 'postmaster',
-          MAIL_VUSERS_FILE: vusersFile,
           MAILDIR_ROOT: maildirRoot,
-          FORGEJO_MAILBOX_MAP: ownerMapFile,
-          SENDER_LISTS_DIR: senderListsDir,
           SESSION_SECRET,
           FORGEJO_URL: 'https://forgejo.smoke.example',
           FORGEJO_CLIENT_ID: 'smoke-client-id',
-          FORGEJO_CLIENT_SECRET: 'smoke-client-secret',
-          RSPAMD_URL: 'http://127.0.0.1:1'
+          FORGEJO_CLIENT_SECRET: 'smoke-client-secret'
         },
         stdio: ['ignore', 'pipe', 'pipe']
       });
@@ -140,16 +102,12 @@ test(
       assert.match(loginHtml, /forgejo\.smoke\.example/);
 
       const healthResponse = await fetch(`${baseUrl}/healthz`);
-      assert.ok(
-        [200, 503].includes(healthResponse.status),
-        `unexpected /healthz status: ${healthResponse.status}`
-      );
       const health = await healthResponse.json();
+      assert.equal(health.checks?.webmail, 'ok');
       assert.equal(health.checks?.maildir, 'ok');
-      assert.equal(typeof health.checks?.webmail, 'string');
-      assert.equal(typeof health.checks?.redis, 'string');
-      assert.equal(typeof health.checks?.rspamd, 'string');
-      assert.equal(typeof health.checks?.smtpd, 'string');
+      const allOk = Object.values(health.checks ?? {}).every((check) => check === 'ok');
+      assert.equal(health.status, allOk ? 'ok' : 'error');
+      assert.equal(healthResponse.status, allOk ? 200 : 503);
     } finally {
       await stopProcess(serverProcess);
       await fs.rm(root, { recursive: true, force: true });

@@ -3,51 +3,18 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { freePort, sleep, stopProcess, waitFor } from '../process-helpers.mjs';
 
 const WEBMAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const VITE_BIN = path.join(WEBMAIL_ROOT, 'node_modules/vite/bin/vite.js');
 const SESSION_SECRET = 'browser-test-session-secret-0123456789';
 const MESSAGE_ID = 'browser-remote-image-test';
 const PIXEL = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitFor(check, timeoutMs, label, getLog = () => '') {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = '';
-  while (Date.now() < deadline) {
-    try {
-      if (await check()) return;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      if (lastError.startsWith('FATAL: ')) break;
-    }
-    await sleep(150);
-  }
-  throw new Error(
-    `Timed out waiting for ${label}${lastError ? `: ${lastError}` : ''}${getLog() ? `\n${getLog()}` : ''}`
-  );
-}
 
 function createSessionToken(user) {
   const payload = {
@@ -57,16 +24,6 @@ function createSessionToken(user) {
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return `${body}.${signature}`;
-}
-
-async function stopProcess(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  child.kill('SIGTERM');
-  await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(3000)]);
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill('SIGKILL');
-    await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(1000)]);
-  }
 }
 
 test(

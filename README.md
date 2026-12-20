@@ -506,9 +506,38 @@ NANOMAIL_NEW_IMAGE=nanomail:local \
 ./scripts/upgrade-test.sh
 ```
 
-The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. The scheduled **Scheduled image checks** workflow pulls both platforms of the published `:latest` image, scans them, and runs this upgrade test against one fresh build from the default branch.
+The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging.
 
-To test the scheduled scan issue open, update and close path without real findings, run the workflow manually with `test_scenario` set to `open`, `update` or `close`. This mode uses synthetic scan results on a separate issue titled `Scheduled image scan test issue` and skips image work. Run `open` first, then `update`, then `close`. Each run fails if the test issue is not in the expected state.
+### Scheduled image checks
+
+The **Scheduled image checks** workflow runs daily and supports manual runs. It pulls both platforms of the published `:latest` image, scans them, and runs the upgrade test against one fresh build from the default branch.
+
+The workflow has one input, `test_scenario`, with these values:
+
+| `test_scenario` | What the workflow does |
+| --- | --- |
+| `none` (default) | Pulls and scans the published `linux/amd64` and `linux/arm64` images, builds a fresh `linux/amd64` image, and runs the upgrade and restore test. This is the normal run. |
+| `open` | Uses synthetic scan findings and skips all image work. Creates the test issue if no open test issue exists. |
+| `update` | Uses synthetic scan findings and skips all image work. Updates the open test issue with new synthetic findings. |
+| `close` | Uses synthetic scan findings with no findings and skips all image work. Closes the open test issue. |
+
+The `open`, `update` and `close` modes do not touch the real scan issue. They use a separate issue titled `Scheduled image scan test issue`. Each run fails if the test issue is not in the expected state:
+
+1. Run `open` when no open test issue exists. It creates the test issue with synthetic `linux/amd64` and `linux/arm64` findings.
+2. Run `update` while the test issue is open. It replaces the body with new synthetic findings.
+3. Run `close` while the test issue is open. It sees no findings and closes the test issue with a comment.
+
+To run a test from the GitHub web interface, open **Actions → Scheduled image checks → Run workflow**, select the `main` branch, choose the `test_scenario` value, and click **Run workflow**.
+
+To run a test with the GitHub CLI, use one of these commands from the repository root:
+
+```bash
+gh workflow run scheduled-image-checks.yml --ref main -f test_scenario=open
+gh workflow run scheduled-image-checks.yml --ref main -f test_scenario=update
+gh workflow run scheduled-image-checks.yml --ref main -f test_scenario=close
+```
+
+Run the commands in that order. Wait for each run to finish before you start the next one.
 
 ## Integration tests
 

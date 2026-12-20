@@ -19,7 +19,7 @@ COPY webmail/ ./
 RUN npm run build
 
 # Stage 2: build security-fixed packages when the Alpine repository lags.
-FROM --platform=$TARGETPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS security-fixes
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS security-fixes
 ARG APORTS_COMMIT
 ENV APORTS_COMMIT=$APORTS_COMMIT
 RUN apk add --no-cache \

@@ -18,6 +18,15 @@ git sparse-checkout set main/busybox main/sqlite
 git fetch -q --depth=1 --filter=blob:none origin "$aports_commit"
 git checkout -q --detach FETCH_HEAD
 
+# The pinned BusyBox APKBUILD enables its test suite. Skip the tests so the
+# aarch64 build does not run them under QEMU, and fail if this edit does not
+# apply to the pinned file.
+sed -i 's/^options="suid net"/options="!check suid net"/' main/busybox/APKBUILD
+grep -q '^options="!check ' main/busybox/APKBUILD || {
+  echo "error: could not disable the busybox check suite" >&2
+  exit 1
+}
+
 export PACKAGER="NanoMail build <build@nanomail.invalid>"
 (
   cd main/busybox

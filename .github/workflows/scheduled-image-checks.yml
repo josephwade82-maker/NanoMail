@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: scheduled-image-checks
+  cancel-in-progress: false
+
 jobs:
   image-checks:
     name: Scan image and test upgrade
@@ -221,10 +225,20 @@ jobs:
         if: steps.report.outputs.published_count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_SCENARIO: ${{ inputs.test_scenario }}
         run: |
           set -euo pipefail
           issue_number=$(gh issue list --state open --limit 100 --search "\"$ISSUE_TITLE\" in:title" --json number,title \
             | jq -r --arg title "$ISSUE_TITLE" 'first(.[] | select(.title == $title) | .number) // empty')
+
+          if [ "${TEST_SCENARIO:-}" = "update" ] && [ -z "$issue_number" ]; then
+            echo "::error::No open test issue exists to update." >&2
+            exit 1
+          fi
+          if [ "${TEST_SCENARIO:-}" = "open" ] && [ -n "$issue_number" ]; then
+            echo "::error::An open test issue already exists. Close it before testing open." >&2
+            exit 1
+          fi
 
           if [ -n "$issue_number" ]; then
             if [ "$(gh issue view "$issue_number" --json body --jq .body)" != "$(cat issue-body.md)" ]; then
@@ -239,10 +253,16 @@ jobs:
         if: steps.report.outputs.published_count == '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_SCENARIO: ${{ inputs.test_scenario }}
         run: |
           set -euo pipefail
           issue_number=$(gh issue list --state open --limit 100 --search "\"$ISSUE_TITLE\" in:title" --json number,title \
             | jq -r --arg title "$ISSUE_TITLE" 'first(.[] | select(.title == $title) | .number) // empty')
+
+          if [ "${TEST_SCENARIO:-}" = "close" ] && [ -z "$issue_number" ]; then
+            echo "::error::No open test issue exists to close." >&2
+            exit 1
+          fi
 
           if [ -n "$issue_number" ]; then
             gh issue close "$issue_number" --comment "The scheduled image scan at $(date -u '+%Y-%m-%d %H:%M UTC') found no fixable HIGH or CRITICAL findings in the published linux/amd64 and linux/arm64 images."

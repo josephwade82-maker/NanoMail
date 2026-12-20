@@ -53,34 +53,38 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
+      - name: Install skopeo
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes skopeo
+
       # Shared images for the scan checks and the upgrade check.
       - name: Pull published images
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == '' || inputs.test_scenario == 'none' }}
         run: |
           set -euo pipefail
+          authfile="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
           digest=
           for platform in amd64 arm64; do
-            # Docker keeps the existing tag when the index digest is unchanged.
-            # Remove the tag first so the pull switches to the requested platform.
-            docker rmi "$IMAGE:latest" >/dev/null 2>&1 || true
-            if ! docker pull --platform "linux/$platform" "$IMAGE:latest"; then
+            if ! skopeo copy --authfile "$authfile" \
+              --override-os linux --override-arch "$platform" \
+              "docker://$IMAGE:latest" "docker-daemon:nanomail:published-$platform"; then
               echo "::error::Could not pull the published image $IMAGE:latest for linux/$platform." >&2
               exit 1
             fi
-            actual_arch=$(docker image inspect --format '{{.Architecture}}' "$IMAGE:latest")
+            actual_arch=$(docker image inspect --format '{{.Architecture}}' "nanomail:published-$platform")
             if [ "$actual_arch" != "$platform" ]; then
               echo "::error::Pulled image for linux/$platform has architecture $actual_arch." >&2
               exit 1
             fi
             if [ "$platform" = amd64 ]; then
-              digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:latest" \
-                | awk -v prefix="$IMAGE@" 'index($0, prefix) == 1 { print; exit }')
-              if [ -z "$digest" ]; then
+              index_digest=$(skopeo inspect --authfile "$authfile" --raw "docker://$IMAGE:latest" \
+                | sha256sum | awk '{ print $1 }')
+              if [ -z "$index_digest" ]; then
                 echo "::error::Could not read the digest of the published image $IMAGE:latest." >&2
                 exit 1
               fi
+              digest="$IMAGE@sha256:$index_digest"
             fi
-            docker tag "$IMAGE:latest" "nanomail:published-$platform"
             echo "Pulled $IMAGE:latest for linux/$platform as nanomail:published-$platform."
           done
           echo "PUBLISHED_REF=$digest" >> "$GITHUB_ENV"

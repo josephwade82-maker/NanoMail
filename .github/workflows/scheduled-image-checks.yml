@@ -377,7 +377,7 @@ jobs:
           upstream_ready=true
           check_upstream() {
             local pkg=$1 want=$2 have
-            have=$(printf '%s\n' "$index" | awk -v pkg="$pkg" '$1 == pkg {print $2; exit}')
+            have=$(printf '%s\n' "$index" | awk -v pkg="$pkg" '$1 == pkg {value = $2} END {print value}')
             if [ -z "$have" ] || ! version_at_least "$have" "$want"; then
               echo "Alpine aarch64 $pkg is ${have:-missing}; need $want or newer."
               upstream_ready=false
@@ -507,6 +507,7 @@ jobs:
       - name: Open or update failure issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           BUILD_RESULT: ${{ needs.build.result }}
           SCAN_RESULT: ${{ needs.scan.result }}
           WATCH_RESULT: ${{ needs.alpine_watch.result }}

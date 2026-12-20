@@ -69,6 +69,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    concurrency:
+      group: ci-image-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -242,7 +245,7 @@ jobs:
           digest=""
           for tag in "${tags[@]}"; do
             digestfile=$(mktemp)
-            skopeo copy --all --authfile "$authfile" --digestfile "$digestfile" \
+            skopeo copy --all --preserve-digests --authfile "$authfile" --digestfile "$digestfile" \
               "oci-archive:$IMAGE_ARCHIVE" "docker://$tag"
             push_digest=$(cat "$digestfile")
             rm -f -- "$digestfile"

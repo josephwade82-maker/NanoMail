@@ -207,6 +207,7 @@ dkim_checksum() {
 
 archive_dir=$(mktemp -d)
 archive="$archive_dir/nanomail-upgrade-backup.tar.gz"
+archive_listing="$archive_dir/archive-list.txt"
 sample_name="upgrade-$run_id"
 post_sample_name="upgrade-after-$run_id"
 sample_path="/var/mail/vmail/postmaster/new/$sample_name"
@@ -263,11 +264,11 @@ if [ ! -s "$archive" ]; then
   echo "error: backup archive is empty" >&2
   exit 1
 fi
-if ! tar -tzf "$archive" >/dev/null 2>&1; then
+if ! tar -tzf "$archive" > "$archive_listing" 2>/dev/null; then
   echo "error: backup archive is not a valid gzip-compressed tar archive" >&2
   exit 1
 fi
-if ! tar -tzf "$archive" | grep -Fq "var/mail/vmail/postmaster/new/$sample_name"; then
+if ! grep -Fq "var/mail/vmail/postmaster/new/$sample_name" "$archive_listing"; then
   echo "error: backup archive does not contain the sample mail" >&2
   exit 1
 fi

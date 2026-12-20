@@ -21,7 +21,6 @@ RUN npm run build
 # Stage 2: build security-fixed packages when the Alpine repository lags.
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS security-fixes
 ARG APORTS_COMMIT
-ENV APORTS_COMMIT=$APORTS_COMMIT
 RUN apk add --no-cache \
       alpine-sdk \
       bash \
@@ -47,10 +46,17 @@ RUN chmod 755 /usr/local/bin/build-alpine-security-fixes.sh
 USER builder
 WORKDIR /home/builder
 RUN set -eu; \
-    if apk add --no-cache --simulate busybox=1.37.0-r24 sqlite-libs=3.49.2-r2 >/dev/null 2>&1; then \
-      echo "The Alpine repository already has the fixed packages."; \
+    groups=; \
+    if ! apk add --no-cache --simulate 'busybox>=1.37.0-r24' >/dev/null 2>&1; then \
+      groups="$groups busybox"; \
+    fi; \
+    if ! apk add --no-cache --simulate 'sqlite-libs>=3.49.2-r2' >/dev/null 2>&1; then \
+      groups="$groups sqlite"; \
+    fi; \
+    if [ -n "$groups" ]; then \
+      /usr/local/bin/build-alpine-security-fixes.sh $groups; \
     else \
-      /usr/local/bin/build-alpine-security-fixes.sh; \
+      echo "The Alpine repository already has the fixed packages."; \
     fi
 
 # Stage 3: runtime on Alpine Linux
@@ -84,10 +90,10 @@ RUN set -eu; \
     if [ -n "$(ls -A /tmp/security-fixes)" ]; then \
       apk add --no-cache --allow-untrusted /tmp/security-fixes/*.apk; \
       for pkg in \
-        busybox=1.37.0-r24 \
-        busybox-binsh=1.37.0-r24 \
-        ssl_client=1.37.0-r24 \
-        sqlite-libs=3.49.2-r2; do \
+        'busybox>=1.37.0-r24' \
+        'busybox-binsh>=1.37.0-r24' \
+        'ssl_client>=1.37.0-r24' \
+        'sqlite-libs>=3.49.2-r2'; do \
         apk info -e "$pkg" >/dev/null; \
       done; \
     fi; \

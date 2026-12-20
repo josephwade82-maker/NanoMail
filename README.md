@@ -73,7 +73,7 @@ Portainer cannot reliably build an image from a Git stack. Use `docker-compose.y
      ```
 
      Run the command from a checkout of this repository on the Docker host. If Portainer manages a remote Docker host, build the image there or push it to a registry instead.
-   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On another architecture, build the image on that host.
+   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On an architecture other than `linux/amd64` or `linux/arm64`, build the image on that host.
 
 2. In Portainer, open **Stacks → Add stack**:
    - For **Git repository**, select the repository and branch and keep **Compose path** as `docker-compose.yml`.
@@ -507,6 +507,8 @@ NANOMAIL_NEW_IMAGE=nanomail:local \
 ```
 
 The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. The scheduled **Scheduled image checks** workflow runs the image scan and this upgrade test with one pull of the published `:latest` image and one fresh build from the default branch.
+
+To test the scheduled scan issue open, update and close path without real findings, run the workflow manually with `test_scenario` set to `open`, `update` or `close`. This mode uses synthetic scan results on a separate issue titled `Scheduled image scan test issue` and skips image work. Run `open` first, then `update`, then `close`. Each run fails if the test issue is not in the expected state.
 
 ## Integration tests
 

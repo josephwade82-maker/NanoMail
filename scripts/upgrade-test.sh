@@ -1,8 +1,9 @@
 #!/bin/sh
 # NanoMail image upgrade test.
 # Starts the previous image, adds sample mail and a sender-list entry, backs up
-# the data, starts the new image on the same volumes, checks health and mail
-# access, then restores the old backup on the new image.
+# the data with the new image's backup script, starts the new image on the same
+# volumes, checks health and mail access, then restores the old backup on the
+# new image.
 #
 # Usage:
 #   NANOMAIL_PREVIOUS_IMAGE=<image> NANOMAIL_NEW_IMAGE=<image> ./scripts/upgrade-test.sh
@@ -53,6 +54,7 @@ run_id=$(date +%s)-$$
 project="nanomail-upgrade-$run_id"
 container="nanomail-upgrade-$run_id"
 archive_dir=
+script_container=
 
 # Do not read the host's .env file or touch a running stack's image, container
 # or volumes. Compose interpolates these values from the environment.
@@ -102,6 +104,9 @@ compose() {
 cleanup() {
   status=$?
   trap - EXIT INT TERM
+  if [ -n "$script_container" ]; then
+    docker rm -f "$script_container" >/dev/null 2>&1 || true
+  fi
   if [ "$status" -ne 0 ]; then
     echo "== Container logs (last 100 lines)" >&2
     (compose logs --tail 100 mailserver || true) >&2
@@ -154,8 +159,8 @@ verify_running_image() {
 }
 
 write_sample_mail() {
-  sample_name=$1
-  docker exec -i "$container" env SAMPLE_NAME="$sample_name" sh -s <<'SH'
+  mail_name=$1
+  docker exec -i "$container" env SAMPLE_NAME="$mail_name" sh -s <<'SH'
 set -eu
 mkdir -p /var/mail/vmail/postmaster/new /var/mail/vmail/postmaster/cur /var/mail/vmail/postmaster/tmp
 file="/var/mail/vmail/postmaster/new/$SAMPLE_NAME"
@@ -238,9 +243,19 @@ if [ -z "$dkim_before" ]; then
   exit 1
 fi
 
-echo "== Backing up the previous image data"
+echo "== Backing up the previous image data with the new image backup script"
+script_container="nanomail-upgrade-script-$run_id"
+docker create --name "$script_container" "$new_image" >/dev/null
+if ! docker cp "$script_container:/usr/local/bin/backup-restore.sh" "$archive_dir/backup-restore.sh"; then
+  echo "error: new image $new_image does not contain /usr/local/bin/backup-restore.sh" >&2
+  exit 1
+fi
+docker rm "$script_container" >/dev/null
+script_container=
+docker cp "$archive_dir/backup-restore.sh" "$container:/tmp/nanomail-backup-restore.sh"
+docker exec "$container" chmod 755 /tmp/nanomail-backup-restore.sh
 compose exec -T mailserver env NANOMAIL_BACKUP_IN_CONTAINER=1 \
-  /usr/local/bin/backup-restore.sh backup - > "$archive"
+  /tmp/nanomail-backup-restore.sh backup - > "$archive"
 if [ ! -s "$archive" ]; then
   echo "error: backup archive is empty" >&2
   exit 1

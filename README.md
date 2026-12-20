@@ -496,7 +496,7 @@ The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL
 
 ## Upgrade test
 
-The upgrade test starts the previous image, adds sample mail and a sender-list entry, backs up the data, then starts the new image on the same Compose volumes. It checks health and mail access, restores the old backup on the new image, and checks that the restore removed data written after the upgrade.
+The upgrade test starts the previous image, adds sample mail and a sender-list entry, backs up the data with the new image's backup script, then starts the new image on the same Compose volumes. It uses the new image's script so an older previous image with an older backup script can still be tested. It checks health and mail access, restores the old backup on the new image, and checks that the restore removed data written after the upgrade.
 
 Pull or build both images first, then run the script from the repository root:
 

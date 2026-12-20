@@ -60,6 +60,9 @@ jobs:
           set -euo pipefail
           digest=
           for platform in amd64 arm64; do
+            # Docker keeps the existing tag when the index digest is unchanged.
+            # Remove the tag first so the pull switches to the requested platform.
+            docker rmi "$IMAGE:latest" >/dev/null 2>&1 || true
             if ! docker pull --platform "linux/$platform" "$IMAGE:latest"; then
               echo "::error::Could not pull the published image $IMAGE:latest for linux/$platform." >&2
               exit 1

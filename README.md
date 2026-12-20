@@ -73,7 +73,7 @@ Portainer cannot reliably build an image from a Git stack. Use `docker-compose.y
      ```
 
      Run the command from a checkout of this repository on the Docker host. If Portainer manages a remote Docker host, build the image there or push it to a registry instead.
-   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On an architecture other than `linux/amd64` or `linux/arm64`, build the image on that host.
+   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. When Alpine's `aarch64` repository lacks a security fix that `x86_64` already has, the build compiles the fixed `busybox` and `sqlite-libs` packages from a pinned Alpine `aports` commit and installs them. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On an architecture other than `linux/amd64` or `linux/arm64`, build the image on that host.
 
 2. In Portainer, open **Stacks → Add stack**:
    - For **Git repository**, select the repository and branch and keep **Compose path** as `docker-compose.yml`.

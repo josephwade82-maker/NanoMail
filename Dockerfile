@@ -1,5 +1,13 @@
 # NanoMail - Alpine Linux mail server + Svelte webmail + RSPAMD
 # Base image digests are updated by Dependabot.
+#
+# Alpine 3.22 publishes some fixes on x86_64 before aarch64. The
+# security-fixes stage builds the fixed packages from this pinned Alpine
+# aports commit when the repository does not have them for the target
+# architecture. Remove that stage and the runtime install step once Alpine
+# publishes busybox 1.37.0-r24 and sqlite-libs 3.49.2-r2 for all supported
+# architectures.
+ARG APORTS_COMMIT=7732e484bbaf1efe28b55b65c29297d56030c369
 
 # Stage 1: build the SvelteKit webmail client on the build host.
 # The webmail output is static JavaScript and does not depend on the target CPU.
@@ -10,7 +18,42 @@ RUN npm ci
 COPY webmail/ ./
 RUN npm run build
 
-# Stage 2: runtime on Alpine Linux
+# Stage 2: build security-fixed packages when the Alpine repository lags.
+FROM --platform=$TARGETPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS security-fixes
+ARG APORTS_COMMIT
+ENV APORTS_COMMIT=$APORTS_COMMIT
+RUN apk add --no-cache \
+      alpine-sdk \
+      bash \
+      bzip2 \
+      ca-certificates \
+      git \
+      linux-headers \
+      openssl-dev \
+      perl \
+      readline-dev \
+      utmps-dev \
+      utmps-static \
+ && adduser -D builder \
+ && addgroup builder abuild \
+ && mkdir -p /var/cache/distfiles /out \
+ && chown builder:abuild /var/cache/distfiles /out \
+ && chmod g+w /var/cache/distfiles \
+ && su builder -s /bin/sh -c 'HOME=/home/builder abuild-keygen -a -n' \
+ && cp /home/builder/.abuild/*.rsa.pub /etc/apk/keys/ \
+ && chmod 644 /etc/apk/keys/*.rsa.pub
+COPY docker/build-alpine-security-fixes.sh /usr/local/bin/build-alpine-security-fixes.sh
+RUN chmod 755 /usr/local/bin/build-alpine-security-fixes.sh
+USER builder
+WORKDIR /home/builder
+RUN set -eu; \
+    if apk add --no-cache --simulate busybox=1.37.0-r24 sqlite-libs=3.49.2-r2 >/dev/null 2>&1; then \
+      echo "The Alpine repository already has the fixed packages."; \
+    else \
+      /usr/local/bin/build-alpine-security-fixes.sh; \
+    fi
+
+# Stage 3: runtime on Alpine Linux
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 RUN apk upgrade --no-cache \
  && apk add --no-cache \
@@ -34,6 +77,21 @@ RUN apk upgrade --no-cache \
  && chown -R redis:redis /var/lib/redis \
  && chmod 750 /run/rspamd /var/lib/redis \
  && chmod 700 /var/lib/acme
+
+# Install the fixed packages when the security-fixes stage built them.
+COPY --from=security-fixes /out /tmp/security-fixes
+RUN set -eu; \
+    if [ -n "$(ls -A /tmp/security-fixes)" ]; then \
+      apk add --no-cache --allow-untrusted /tmp/security-fixes/*.apk; \
+      for pkg in \
+        busybox=1.37.0-r24 \
+        busybox-binsh=1.37.0-r24 \
+        ssl_client=1.37.0-r24 \
+        sqlite-libs=3.49.2-r2; do \
+        apk info -e "$pkg" >/dev/null; \
+      done; \
+    fi; \
+    rm -rf /tmp/security-fixes
 
 WORKDIR /app
 COPY --from=webbuild /app/build ./build

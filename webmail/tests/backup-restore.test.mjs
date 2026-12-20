@@ -138,25 +138,32 @@ function relativeToRoot(filePath) {
 }
 
 function runScript(fixture, args, { input, env = {} } = {}) {
+  const childEnv = {
+    ...process.env,
+    NANOMAIL_BACKUP_IN_CONTAINER: '1',
+    NANOMAIL_BACKUP_MANAGE_SERVICES: '0',
+    MAILDIR_ROOT: fixture.mailRoot,
+    DKIM_DIR: fixture.dkimDir,
+    MAP_DIR: fixture.mapsDir,
+    FORGEJO_MAILBOX_MAP: fixture.ownerMap,
+    TMPDIR: fixture.tmpDir,
+    NANOMAIL_MAIL_OWNER: 'vmail:vmail',
+    NANOMAIL_DKIM_OWNER: 'rspamd:rspamd',
+    NANOMAIL_MAP_OWNER: 'rspamd:rspamd',
+    NANOMAIL_MAP_USER_OWNER: 'vmail:rspamd',
+    NANOMAIL_OWNER_MAP_OWNER: '',
+    PATH: `${fixture.binDir}:${process.env.PATH}`
+  };
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) {
+      delete childEnv[key];
+    } else {
+      childEnv[key] = value;
+    }
+  }
   const result = spawnSync('sh', [SCRIPT_PATH, ...args], {
     cwd: fixture.root,
-    env: {
-      ...process.env,
-      NANOMAIL_BACKUP_IN_CONTAINER: '1',
-      NANOMAIL_BACKUP_MANAGE_SERVICES: '0',
-      MAILDIR_ROOT: fixture.mailRoot,
-      DKIM_DIR: fixture.dkimDir,
-      MAP_DIR: fixture.mapsDir,
-      FORGEJO_MAILBOX_MAP: fixture.ownerMap,
-      TMPDIR: fixture.tmpDir,
-      NANOMAIL_MAIL_OWNER: 'vmail:vmail',
-      NANOMAIL_DKIM_OWNER: 'rspamd:rspamd',
-      NANOMAIL_MAP_OWNER: 'rspamd:rspamd',
-      NANOMAIL_MAP_USER_OWNER: 'vmail:rspamd',
-      NANOMAIL_OWNER_MAP_OWNER: '',
-      PATH: `${fixture.binDir}:${process.env.PATH}`,
-      ...env
-    },
+    env: childEnv,
     input,
     encoding: undefined,
     timeout: 20000,
@@ -228,6 +235,45 @@ test('backup includes the mailbox owner map and restore restores it', { timeout:
   assert.equal(await exists(path.join(fixture.mailRoot, 'alice/new/new-only.msg')), false);
   assert.equal(await exists(path.join(fixture.dkimDir, 'new.key')), false);
   assert.equal(await exists(path.join(fixture.mapsDir, 'user/new.map')), false);
+});
+
+test('container mode uses the default sender map directory /var/lib/rspamd-maps', { timeout: 20000 }, async (t) => {
+  const fixture = await createFixture(t);
+
+  const guard = runScript(fixture, ['backup', path.join(fixture.root, 'guard.tar.gz')], {
+    env: {
+      MAP_DIR: undefined,
+      FORGEJO_MAILBOX_MAP: '/var/lib/rspamd-maps/forgejo-mailboxes.json'
+    }
+  });
+  assert.notEqual(guard.status, 0, 'expected backup to reject an owner map inside the default sender map directory');
+  assert.match(
+    guard.stderr,
+    /FORGEJO_MAILBOX_MAP must be outside the mail, DKIM and sender map directories: \/var\/lib\/rspamd-maps\/forgejo-mailboxes\.json/
+  );
+
+  const archive = path.join(fixture.root, 'default-maps.tar.gz');
+  const tarResult = spawnSync(
+    'tar',
+    [
+      '-czf',
+      archive,
+      '-C',
+      '/',
+      relativeToRoot(fixture.mailRoot),
+      relativeToRoot(fixture.dkimDir),
+      '-C',
+      fixture.root,
+      'var/lib/rspamd-maps'
+    ],
+    { encoding: 'utf8' }
+  );
+  assert.equal(tarResult.status, 0, `tar -czf failed: ${tarResult.stderr}`);
+
+  const validate = runScript(fixture, ['validate', archive], {
+    env: { MAP_DIR: undefined }
+  });
+  expectSuccess(validate, 'validate with the default sender map directory');
 });
 
 test('validate reads a backup archive from stdin', { timeout: 20000 }, async (t) => {

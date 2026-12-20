@@ -23,10 +23,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  image-checks:
-    name: Scan image and test upgrade
+  build:
+    name: Build fresh image
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build fresh image
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
+        run: docker build --pull --no-cache --tag nanomail:rebuild .
+
+      - name: Save fresh image
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
+        run: |
+          set -euo pipefail
+          docker save nanomail:rebuild | gzip -1 > "$RUNNER_TEMP/nanomail-rebuild.tar.gz"
+
+      - name: Upload fresh image
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nanomail-rebuild
+          path: ${{ runner.temp }}/nanomail-rebuild.tar.gz
+          retention-days: 1
+
+  scan:
+    name: Scan images and manage issue
+    needs:
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read
@@ -57,7 +88,6 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
         run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes skopeo
 
-      # Shared images for the scan checks and the upgrade check.
       - name: Pull published images
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
         run: |
@@ -85,9 +115,19 @@ jobs:
           done
           echo "PUBLISHED_REF=$IMAGE@$digest" >> "$GITHUB_ENV"
 
-      - name: Build fresh image
+      - name: Download fresh image
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
-        run: docker build --pull --no-cache --tag nanomail:rebuild .
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nanomail-rebuild
+          path: ${{ runner.temp }}
+
+      - name: Load fresh image
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/nanomail-rebuild.tar.gz"
+          docker image inspect nanomail:rebuild >/dev/null
 
       - name: Prepare synthetic findings for issue test
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.test_scenario == 'open' || inputs.test_scenario == 'update') }}
@@ -274,10 +314,252 @@ jobs:
             echo "No fixable HIGH or CRITICAL findings in the published linux/amd64 and linux/arm64 images."
           fi
 
-      # Upgrade check
+  alpine_watch:
+    name: Watch Alpine arm64 fixes
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+      actions: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes skopeo
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      # Trigger a rebuild when Alpine publishes the fixed aarch64 packages.
+      # Remove this job together with the Dockerfile security-fixes stage once
+      # Alpine no longer lags on aarch64.
+      - name: Check Alpine aarch64 fixes and trigger rebuild
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          alpine_version=$(awk '/^FROM alpine:/ {sub(/^FROM alpine:/, ""); sub(/@.*/, ""); print; exit}' Dockerfile)
+          if [ -z "$alpine_version" ]; then
+            echo "::error::Could not read the Alpine version from the Dockerfile." >&2
+            exit 1
+          fi
+          index_url="https://dl-cdn.alpinelinux.org/alpine/v${alpine_version}/main/aarch64/APKINDEX.tar.gz"
+          echo "Checking $index_url"
+          curl -fsSL "$index_url" -o "$tmpdir/APKINDEX.tar.gz"
+          index=$(tar -xOzf "$tmpdir/APKINDEX.tar.gz" APKINDEX | awk '
+            BEGIN { RS=""; FS="\n" }
+            {
+              p=""; v="";
+              for (i=1; i<=NF; i++) {
+                if ($i ~ /^P:/) p=substr($i,3)
+                if ($i ~ /^V:/) v=substr($i,3)
+              }
+              if (p != "") print p, v
+            }
+          ')
+          version_at_least() {
+            local have=$1 want=$2
+            [ "$(printf '%s\n%s\n' "$want" "$have" | sort -V | head -n 1)" = "$want" ]
+          }
+          upstream_ready=true
+          check_upstream() {
+            local pkg=$1 want=$2 have
+            have=$(printf '%s\n' "$index" | awk -v pkg="$pkg" '$1 == pkg {print $2; exit}')
+            if [ -z "$have" ] || ! version_at_least "$have" "$want"; then
+              echo "Alpine aarch64 $pkg is ${have:-missing}; need $want or newer."
+              upstream_ready=false
+            fi
+          }
+          check_upstream busybox 1.37.0-r24
+          check_upstream busybox-binsh 1.37.0-r24
+          check_upstream ssl_client 1.37.0-r24
+          check_upstream sqlite-libs 3.49.2-r2
+          if [ "$upstream_ready" != "true" ]; then
+            echo "Alpine aarch64 repository does not have all fixed packages yet."
+            exit 0
+          fi
+          echo "Alpine aarch64 repository has all fixed packages."
+
+          published_ready=false
+          authfile="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+          if skopeo copy --authfile "$authfile" \
+            --override-os linux --override-arch arm64 \
+            "docker://$IMAGE:latest" "docker-daemon:nanomail:published-arm64"; then
+            actual_arch=$(docker image inspect --format '{{.Architecture}}' nanomail:published-arm64)
+            if [ "$actual_arch" = "arm64" ]; then
+              rc=0
+              docker run --rm --platform linux/arm64 --entrypoint sh nanomail:published-arm64 -c '
+                set -eu
+                if apk info -e "busybox>=1.37.0-r24" >/dev/null 2>&1 &&
+                   apk info -e "busybox-binsh>=1.37.0-r24" >/dev/null 2>&1 &&
+                   apk info -e "ssl_client>=1.37.0-r24" >/dev/null 2>&1 &&
+                   apk info -e "sqlite-libs>=3.49.2-r2" >/dev/null 2>&1; then
+                  exit 0
+                fi
+                exit 10
+              ' || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                published_ready=true
+                echo "The published arm64 image already has the fixed packages."
+              elif [ "$rc" -eq 10 ]; then
+                echo "The published arm64 image does not have all fixed packages yet; rebuild needed."
+              else
+                echo "::warning::Could not inspect the published arm64 image packages (exit $rc); rebuild needed." >&2
+              fi
+            else
+              echo "::warning::Pulled arm64 image has architecture $actual_arch; rebuild needed." >&2
+            fi
+          else
+            echo "::warning::Could not pull the published image $IMAGE:latest for linux/arm64; rebuild needed." >&2
+          fi
+          if [ "$published_ready" = "true" ]; then
+            echo "The published arm64 image already has the fixed packages; no rebuild needed."
+            exit 0
+          fi
+          gh workflow run ci.yml --ref "${{ github.event.repository.default_branch }}"
+          echo "Triggered CI on ${{ github.event.repository.default_branch }} to rebuild and publish the image."
+
+  upgrade:
+    name: Run upgrade and restore test
+    needs:
+      - build
+    if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes skopeo
+
+      - name: Pull published amd64 image
+        run: |
+          set -euo pipefail
+          authfile="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+          if ! skopeo copy --authfile "$authfile" \
+            --override-os linux --override-arch amd64 \
+            "docker://$IMAGE:latest" "docker-daemon:nanomail:published-amd64"; then
+            echo "::error::Could not pull the published image $IMAGE:latest for linux/amd64." >&2
+            exit 1
+          fi
+          actual_arch=$(docker image inspect --format '{{.Architecture}}' nanomail:published-amd64)
+          if [ "$actual_arch" != "amd64" ]; then
+            echo "::error::Pulled image for linux/amd64 has architecture $actual_arch." >&2
+            exit 1
+          fi
+          echo "Pulled $IMAGE:latest for linux/amd64 as nanomail:published-amd64."
+
+      - name: Download fresh image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nanomail-rebuild
+          path: ${{ runner.temp }}
+
+      - name: Load fresh image
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/nanomail-rebuild.tar.gz"
+          docker image inspect nanomail:rebuild >/dev/null
+
       - name: Run upgrade and restore test
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none' }}
         env:
           NANOMAIL_PREVIOUS_IMAGE: nanomail:published-amd64
           NANOMAIL_NEW_IMAGE: nanomail:rebuild
         run: ./scripts/upgrade-test.sh
+
+  notify-failure:
+    name: Report failed image checks
+    needs:
+      - build
+      - scan
+      - alpine_watch
+      - upgrade
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none') && (needs.build.result == 'failure' || needs.scan.result == 'failure' || needs.alpine_watch.result == 'failure' || needs.upgrade.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open or update failure issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          SCAN_RESULT: ${{ needs.scan.result }}
+          WATCH_RESULT: ${{ needs.alpine_watch.result }}
+          UPGRADE_RESULT: ${{ needs.upgrade.result }}
+        run: |
+          set -euo pipefail
+          title="Scheduled image checks failed"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" 2>/dev/null || echo '{"jobs":[]}')
+          failed_details=$(printf '%s' "$jobs_json" | jq -r '
+            .jobs[]? | select(.conclusion == "failure") |
+            "- [\(.name)](\(.html_url)) Job result: failure",
+            (.steps[]? | select(.conclusion == "failure") | "  - Failed step: \(.name)")
+          ')
+          if [ -z "$failed_details" ]; then
+            failed_details=""
+            if [ "$BUILD_RESULT" = "failure" ]; then
+              failed_details+="- Build fresh image: failure"$'\n'
+            fi
+            if [ "$SCAN_RESULT" = "failure" ]; then
+              failed_details+="- Scan images and manage issue: failure"$'\n'
+            fi
+            if [ "$WATCH_RESULT" = "failure" ]; then
+              failed_details+="- Watch Alpine arm64 fixes: failure"$'\n'
+            fi
+            if [ "$UPGRADE_RESULT" = "failure" ]; then
+              failed_details+="- Run upgrade and restore test: failure"$'\n'
+            fi
+          fi
+          {
+            echo "## Scheduled image checks failed"
+            echo
+            echo "The Scheduled image checks workflow failed at $(date -u '+%Y-%m-%d %H:%M UTC')."
+            echo
+            echo "- Workflow run: $run_url"
+            echo "- Event: \`$GITHUB_EVENT_NAME\`"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo
+            echo "### Failed jobs"
+            echo
+            printf '%s\n' "$failed_details"
+            echo
+            echo "Open the workflow run and check the failed job logs."
+            echo
+            echo "_This issue is maintained by the Scheduled image checks workflow. The workflow updates this issue when a later run fails._"
+          } > failure-issue-body.md
+          issue_number=$(gh issue list --state open --limit 100 --search "\"$title\" in:title" --json number,title \
+            | jq -r --arg title "$title" 'first(.[] | select(.title == $title) | .number) // empty')
+          if [ -n "$issue_number" ]; then
+            if [ "$(gh issue view "$issue_number" --json body --jq .body)" != "$(cat failure-issue-body.md)" ]; then
+              gh issue edit "$issue_number" --body-file failure-issue-body.md
+            fi
+            echo "Updated existing failure issue #$issue_number."
+          else
+            gh issue create --title "$title" --body-file failure-issue-body.md
+          fi

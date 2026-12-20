@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_test:
+        description: 'Test publish digest checks against a local registry (no release publish)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -198,13 +204,48 @@ jobs:
           fi
           echo "The scanned amd64 image and the arm64 image are unchanged."
 
+      - name: Start temporary local registry for publish preflight
+        if: (github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || inputs.publish_test == true))
+        run: |
+          set -euo pipefail
+          docker run -d --name nanomail-publish-test-registry -p 127.0.0.1:5000:5000 \
+            registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          for _ in {1..30}; do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then
+              echo "Local test registry is ready at http://127.0.0.1:5000."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::The local test registry did not start." >&2
+          docker logs nanomail-publish-test-registry >&2 || true
+          exit 1
+
+      - name: Test publish logic against the local registry
+        if: (github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || inputs.publish_test == true))
+        env:
+          PUBLISH_TLS_VERIFY: 'false'
+          PUBLISH_SUMMARY_TITLE: Publish test image (local registry)
+        run: |
+          set -euo pipefail
+          amd64_id=$(docker image inspect --format '{{.Id}}' nanomail:ci-amd64)
+          arm64_id=$(docker image inspect --format '{{.Id}}' nanomail:ci-arm64)
+          if [ "$amd64_id" != "$TESTED_IMAGE_ID" ] || [ "$arm64_id" != "$ARM64_IMAGE_ID" ]; then
+            echo "::error::Refusing to test publish: a tested image changed after the scans and smoke test." >&2
+            exit 1
+          fi
+          test_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ./scripts/publish-image.sh "$IMAGE_ARCHIVE" localhost:5000/nanomail \
+            "test-$test_id" "test-$test_id-2"
+          echo "Publish test passed: both tags preserved the built platform digests and match each other."
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))
+        if: ((github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && !(github.event_name == 'workflow_dispatch' && inputs.publish_test == true)
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Publish the tested multi-architecture image
         id: publish
-        if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))
+        if: ((github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && !(github.event_name == 'workflow_dispatch' && inputs.publish_test == true)
         run: |
           set -euo pipefail
           amd64_id=$(docker image inspect --format '{{.Id}}' nanomail:ci-amd64)
@@ -213,66 +254,12 @@ jobs:
             echo "::error::Refusing to publish: a tested image changed after the scans and smoke test." >&2
             exit 1
           fi
-          authfile="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
-          oci_platform_digest() {
-            arch=$1
-            manifest_json=$(tar -xOf "$IMAGE_ARCHIVE" index.json)
-            for _ in 1 2 3; do
-              digest=$(printf '%s' "$manifest_json" | jq -r --arg arch "$arch" '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else empty end')
-              if [ -n "$digest" ]; then
-                printf '%s\n' "$digest"
-                return 0
-              fi
-              next=$(printf '%s' "$manifest_json" | jq -r '.manifests[0].digest // empty')
-              if [ -z "$next" ]; then
-                break
-              fi
-              manifest_json=$(tar -xOf "$IMAGE_ARCHIVE" "blobs/sha256/${next#sha256:}")
-            done
-            echo "::error::Could not find the linux/$arch manifest digest in $IMAGE_ARCHIVE." >&2
-            return 1
-          }
-          built_amd64=$(oci_platform_digest amd64)
-          built_arm64=$(oci_platform_digest arm64)
-          tags=("$IMAGE:${GITHUB_SHA}")
+          tags=("${GITHUB_SHA}")
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             tag=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/[^A-Za-z0-9_.-]/-/g; s/^[^A-Za-z0-9]*//' | cut -c1-128)
             [ -n "$tag" ] || tag="${GITHUB_SHA:0:12}"
-            tags+=("$IMAGE:$tag")
+            tags+=("$tag")
           else
-            tags+=("$IMAGE:latest")
+            tags+=("latest")
           fi
-          digest=""
-          for tag in "${tags[@]}"; do
-            digestfile=$(mktemp)
-            skopeo copy --all --preserve-digests --authfile "$authfile" --digestfile "$digestfile" \
-              "oci-archive:$IMAGE_ARCHIVE" "docker://$tag"
-            push_digest=$(cat "$digestfile")
-            rm -f -- "$digestfile"
-            if [ -z "$push_digest" ]; then
-              echo "::error::Could not read the registry digest for $tag." >&2
-              exit 1
-            fi
-            index_json=$(skopeo inspect --raw --authfile "$authfile" "docker://$tag")
-            published_amd64=$(printf '%s' "$index_json" | jq -r '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else empty end')
-            published_arm64=$(printf '%s' "$index_json" | jq -r '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] | if length == 1 then .[0] else empty end')
-            if [ "$published_amd64" != "$built_amd64" ] || [ "$published_arm64" != "$built_arm64" ]; then
-              echo "::error::Published platform digests for $tag do not match the tested build." >&2
-              exit 1
-            fi
-            if [ -z "$digest" ]; then
-              digest="$push_digest"
-            elif [ "$digest" != "$push_digest" ]; then
-              echo "::error::The registry digest for $tag differs from the first pushed tag." >&2
-              exit 1
-            fi
-            echo "Published $tag as $digest with linux/amd64 and linux/arm64"
-          done
-          {
-            echo "### Published image"
-            echo
-            echo "- Image: \`$IMAGE\`"
-            echo "- Digest: \`$IMAGE@$digest\`"
-            echo "- Platforms: \`linux/amd64\` (\`$built_amd64\`), \`linux/arm64\` (\`$built_arm64\`)"
-            echo "- Commit: \`$GITHUB_SHA\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          ./scripts/publish-image.sh "$IMAGE_ARCHIVE" "$IMAGE" "${tags[@]}"

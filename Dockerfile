@@ -34,7 +34,38 @@ RUN set -eu; \
       groups="$groups sqlite"; \
     fi; \
     mkdir -p /out; \
+    repo_version() { \
+      found=$(apk search --no-cache -e -x "$1") || { \
+        echo "error: could not query Alpine repository for $1." >&2; \
+        exit 1; \
+      }; \
+      latest=; \
+      for line in $found; do \
+        candidate=${line#"$1"-}; \
+        if [ -z "$latest" ] || [ "$(apk version -t "$latest" "$candidate")" = "<" ]; then \
+          latest=$candidate; \
+        fi; \
+      done; \
+      if [ -n "$latest" ]; then printf '%s\n' "$latest"; fi; \
+    }; \
+    refuse_newer_repo_pkg() { \
+      repo=$(repo_version "$1"); \
+      if [ -n "$repo" ] && [ "$(apk version -t "$repo" "$2")" = ">" ]; then \
+        echo "error: Alpine repository already has $1 $repo; refusing to build pinned $2." >&2; \
+        exit 1; \
+      fi; \
+    }; \
     if [ -n "$groups" ]; then \
+      case " $groups " in *" busybox "*) \
+        refuse_newer_repo_pkg busybox 1.37.0-r24; \
+        refuse_newer_repo_pkg busybox-binsh 1.37.0-r24; \
+        refuse_newer_repo_pkg ssl_client 1.37.0-r24; \
+        ;; \
+      esac; \
+      case " $groups " in *" sqlite "*) \
+        refuse_newer_repo_pkg sqlite-libs 3.49.2-r2; \
+        ;; \
+      esac; \
       apk add --no-cache \
         alpine-sdk \
         bash \
@@ -86,11 +117,54 @@ RUN apk upgrade --no-cache \
  && chmod 700 /var/lib/acme
 
 # Install the fixed packages when the security-fixes stage built them, and
-# verify that the runtime image has the minimum fixed versions.
+# verify that the runtime image has the minimum fixed versions. Never install a
+# built package over a same or newer Alpine repository package. A later
+# repository update can remove the pinned version from the index, so use the
+# newer repository package and constrain apk to that version or newer.
 COPY --from=security-fixes /out /tmp/security-fixes
 RUN set -eu; \
+    repo_version() { \
+      found=$(apk search --no-cache -e -x "$1") || { \
+        echo "error: could not query Alpine repository for $1." >&2; \
+        exit 1; \
+      }; \
+      latest=; \
+      for line in $found; do \
+        candidate=${line#"$1"-}; \
+        if [ -z "$latest" ] || [ "$(apk version -t "$latest" "$candidate")" = "<" ]; then \
+          latest=$candidate; \
+        fi; \
+      done; \
+      if [ -n "$latest" ]; then printf '%s\n' "$latest"; fi; \
+    }; \
+    installed_version() { \
+      awk -v pkg="$1" '$0 == "P:" pkg { found = 1; next } found && /^V:/ { sub(/^V:/, ""); print; exit } found && /^P:/ { exit }' /lib/apk/db/installed; \
+    }; \
+    install_built_pkg() { \
+      apk_file=$1; pkg=$2; built=$3; \
+      installed=$(installed_version "$pkg"); \
+      repo=$(repo_version "$pkg"); \
+      if [ -n "$repo" ] && [ "$(apk version -t "$repo" "$built")" != "<" ]; then \
+        echo "Using Alpine repository $pkg $repo instead of built $built."; \
+        if [ -z "$installed" ] || [ "$(apk version -t "$installed" "$repo")" = "<" ]; then \
+          apk add --no-cache --upgrade "$pkg>=$repo"; \
+        fi; \
+      elif [ -n "$installed" ] && [ "$(apk version -t "$installed" "$built")" != "<" ]; then \
+        echo "Keeping installed $pkg $installed instead of built $built."; \
+      else \
+        apk add --no-cache --allow-untrusted "$apk_file"; \
+      fi; \
+    }; \
     if [ -n "$(ls -A /tmp/security-fixes)" ]; then \
-      apk add --no-cache --allow-untrusted /tmp/security-fixes/*.apk; \
+      for apk_file in /tmp/security-fixes/*.apk; do \
+        case "${apk_file##*/}" in \
+          busybox-1.37.0-r24.apk) install_built_pkg "$apk_file" busybox 1.37.0-r24 ;; \
+          busybox-binsh-1.37.0-r24.apk) install_built_pkg "$apk_file" busybox-binsh 1.37.0-r24 ;; \
+          ssl_client-1.37.0-r24.apk) install_built_pkg "$apk_file" ssl_client 1.37.0-r24 ;; \
+          sqlite-libs-3.49.2-r2.apk) install_built_pkg "$apk_file" sqlite-libs 3.49.2-r2 ;; \
+          *) echo "error: unexpected built package ${apk_file##*/}." >&2; exit 1 ;; \
+        esac; \
+      done; \
     fi; \
     for pkg in \
       'busybox>=1.37.0-r24' \

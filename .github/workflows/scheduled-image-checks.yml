@@ -323,6 +323,7 @@ jobs:
       contents: read
       packages: read
       actions: write
+      issues: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -345,6 +346,7 @@ jobs:
       # Remove this job together with the Dockerfile security-fixes stage once
       # Alpine no longer lags on aarch64.
       - name: Check Alpine aarch64 fixes and trigger rebuild
+        id: upstream
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -388,9 +390,11 @@ jobs:
           check_upstream ssl_client 1.37.0-r24
           check_upstream sqlite-libs 3.49.2-r2
           if [ "$upstream_ready" != "true" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "Alpine aarch64 repository does not have all fixed packages yet."
             exit 0
           fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
           echo "Alpine aarch64 repository has all fixed packages."
 
           published_ready=false
@@ -431,6 +435,38 @@ jobs:
           fi
           gh workflow run ci.yml --ref "${{ github.event.repository.default_branch }}"
           echo "Triggered CI on ${{ github.event.repository.default_branch }} to rebuild and publish the image."
+
+      - name: Open reminder to remove the Alpine package workaround
+        if: steps.upstream.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          title="Remove Alpine arm64 package-building workaround"
+          issue_number=$(gh issue list --state open --limit 100 --search "\"$title\" in:title" --json number,title \
+            | jq -r --arg title "$title" 'first(.[] | select(.title == $title) | .number) // empty')
+          {
+            echo "## Remove the Alpine arm64 package-building workaround"
+            echo
+            echo "Alpine's aarch64 repository now has all four fixed packages: \`busybox\` (\`1.37.0-r24\`), \`busybox-binsh\`, \`ssl_client\` and \`sqlite-libs\` (\`3.49.2-r2\`)."
+            echo
+            echo "The temporary workaround is no longer needed. Remove it:"
+            echo
+            echo "- Remove the \`security-fixes\` stage and the runtime install step from \`Dockerfile\`. Keep the minimum-version \`apk info -e\` checks."
+            echo "- Delete \`docker/build-alpine-security-fixes.sh\`."
+            echo "- Remove the \`alpine_watch\` job from \`.github/workflows/scheduled-image-checks.yml\` and update \`README.md\`."
+            echo "- Close this issue after the workaround is removed."
+            echo
+            echo "_This issue is maintained by the Scheduled image checks workflow._"
+          } > workaround-reminder.md
+          if [ -n "$issue_number" ]; then
+            if [ "$(gh issue view "$issue_number" --json body --jq .body)" != "$(cat workaround-reminder.md)" ]; then
+              gh issue edit "$issue_number" --body-file workaround-reminder.md
+            fi
+            echo "Reminder issue #$issue_number is open."
+          else
+            gh issue create --title "$title" --body-file workaround-reminder.md
+          fi
 
   upgrade:
     name: Run upgrade and restore test

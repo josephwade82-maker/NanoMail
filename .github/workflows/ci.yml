@@ -256,6 +256,54 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
 
+      - name: Build vulnerable arm64 image for Trivy gate test
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --tag nanomail:trivy-gate-arm64 \
+            --load \
+            .github/fixtures/trivy-gate
+          arch=$(docker image inspect --format '{{.Architecture}}' nanomail:trivy-gate-arm64)
+          if [ "$arch" != "arm64" ]; then
+            echo "::error::Trivy gate test image architecture is $arch, expected arm64." >&2
+            exit 1
+          fi
+
+      - name: Confirm strict scan rejects a vulnerable arm64 test image
+        id: trivy-gate
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        with:
+          image-ref: nanomail:trivy-gate-arm64
+          format: json
+          output: trivy-gate-test.json
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Verify the Trivy gate failed on the vulnerable arm64 test image
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.trivy-gate.outcome }}" != "failure" ]; then
+            echo "::error::Strict Trivy scan did not fail on the vulnerable arm64 test image." >&2
+            exit 1
+          fi
+          findings=$(jq '
+            [.Results[]? | .Vulnerabilities[]?
+             | select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))]
+            | unique_by([.PkgName, .InstalledVersion, .VulnerabilityID])
+            | length
+          ' trivy-gate-test.json)
+          if [ "$findings" -lt 1 ]; then
+            echo "::error::The Trivy gate test report has no fixable HIGH or CRITICAL findings." >&2
+            exit 1
+          fi
+          echo "Strict arm64 Trivy gate failed as expected with $findings fixable HIGH or CRITICAL finding(s)."
+
       - name: Run smoke test on the amd64 image
         env:
           NANOMAIL_SMOKE_IMAGE: nanomail:ci-amd64

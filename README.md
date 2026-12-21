@@ -545,6 +545,8 @@ Run the commands in that order. Wait for each run to finish before you start the
 
 ### Publish digest test
 
+CI builds `linux/amd64` on an amd64 GitHub-hosted runner and `linux/arm64` on a native `ubuntu-24.04-arm` GitHub-hosted runner. It merges the tested platform images into one multi-architecture archive before the publish steps.
+
 Every publish run first tests the publish logic against a temporary local registry. The job starts a temporary registry on `localhost:5000` and pushes two temporary tags with `scripts/publish-image.sh`. The script checks that the buildx platform digests match the published platform digests and that both tags have the same registry digest. Only after this check passes does the job log in to GitHub Container Registry and push the real tags. The temporary registry and tags exist only during the job.
 
 The CI workflow also has a `publish_test` input for manual runs. Enable `publish_test` to run only the local registry digest test without a real release. The CI job skips the GitHub Container Registry login and the real publish when `publish_test` is enabled. This works from any branch.

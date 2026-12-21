@@ -42,6 +42,8 @@ for archive in "$@"; do
     echo "error: cannot extract OCI archive $archive" >&2
     exit 1
   fi
+  # Buildx archives can contain read-only files and directories.
+  chmod -R u+w "$input_dir"
   if [ ! -f "$input_dir/oci-layout" ] || [ ! -f "$input_dir/index.json" ] || [ ! -d "$input_dir/blobs/sha256" ]; then
     echo "error: $archive is not an OCI image archive" >&2
     exit 1
@@ -54,7 +56,11 @@ for archive in "$@"; do
     cp "$input_dir/oci-layout" "$layout/oci-layout"
     layout_set=true
   fi
-  cp -R "$input_dir/blobs/sha256/." "$blobs/"
+  for blob_file in "$input_dir"/blobs/sha256/*; do
+    if [ -e "$blob_file" ]; then
+      cp -f -- "$blob_file" "$blobs/"
+    fi
+  done
 
   index_list="$work/indexes-$archive_number.txt"
   cp "$input_dir/index.json" "$work/index-$archive_number-0.json"

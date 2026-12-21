@@ -71,10 +71,26 @@ async function createOciArchive(t, name, platform, { nested = false } = {}) {
   }
   await fs.writeFile(path.join(layout, 'index.json'), JSON.stringify(index));
 
+  // Buildx archives can contain read-only blob files and directories.
+  const blobDir = path.join(layout, 'blobs', 'sha256');
+  const blobNames = await fs.readdir(blobDir);
+  for (const blobName of blobNames) {
+    await fs.chmod(path.join(blobDir, blobName), 0o444);
+  }
+  await fs.chmod(blobDir, 0o555);
+
   const archive = path.join(root, `${name}.tar`);
-  const tar = spawnSync('tar', ['-cf', archive, '-C', layout, 'oci-layout', 'index.json', 'blobs'], {
-    encoding: 'utf8'
-  });
+  let tar;
+  try {
+    tar = spawnSync('tar', ['-cf', archive, '-C', layout, 'oci-layout', 'index.json', 'blobs'], {
+      encoding: 'utf8'
+    });
+  } finally {
+    await fs.chmod(blobDir, 0o755);
+    for (const blobName of blobNames) {
+      await fs.chmod(path.join(blobDir, blobName), 0o644);
+    }
+  }
   assert.equal(tar.status, 0, tar.stderr);
   return {
     archive,

@@ -112,6 +112,21 @@ function listArchive(archive) {
   return result.stdout.split('\n').filter(Boolean);
 }
 
+function readMergedPlatformIndex(archive) {
+  const top = JSON.parse(readArchiveFile(archive, 'index.json'));
+  assert.equal(top.manifests.length, 1, 'expected one top-level OCI image descriptor');
+  const descriptor = top.manifests[0];
+  assert.equal(descriptor.mediaType, 'application/vnd.oci.image.index.v1+json');
+  assert.equal(descriptor.platform, undefined);
+  const content = readArchiveFile(
+    archive,
+    `blobs/sha256/${descriptor.digest.slice('sha256:'.length)}`
+  );
+  assert.equal(Buffer.byteLength(content), descriptor.size);
+  assert.equal(`sha256:${sha256Hex(content)}`, descriptor.digest);
+  return JSON.parse(content);
+}
+
 function runMerge(output, inputs) {
   return spawnSync('sh', [SCRIPT_PATH, output, ...inputs], {
     cwd: REPO_ROOT,
@@ -130,7 +145,7 @@ test('merge keeps linux/amd64 and linux/arm64 manifest digests and blobs', async
   const result = runMerge(output, [amd64.archive, arm64.archive]);
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
 
-  const index = JSON.parse(readArchiveFile(output, 'index.json'));
+  const index = readMergedPlatformIndex(output);
   assert.equal(index.manifests.length, 2);
   const byArch = Object.fromEntries(
     index.manifests.map((descriptor) => [descriptor.platform.architecture, descriptor])
@@ -169,7 +184,7 @@ test('merge flattens a nested OCI index and keeps the platform digest', async (t
   const result = runMerge(output, [amd64.archive, arm64.archive]);
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
 
-  const index = JSON.parse(readArchiveFile(output, 'index.json'));
+  const index = readMergedPlatformIndex(output);
   assert.equal(index.manifests.length, 2);
   const arm64Descriptor = index.manifests.find(
     (descriptor) => descriptor.platform.architecture === 'arm64'

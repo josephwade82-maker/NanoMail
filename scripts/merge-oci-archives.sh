@@ -123,25 +123,34 @@ if [ "$layout_set" != true ] || [ "$descriptor_count" -eq 0 ]; then
   exit 1
 fi
 
+merged_index="$work/merged-index.json"
 jq -s '{
   schemaVersion: 2,
   mediaType: "application/vnd.oci.image.index.v1+json",
   manifests: sort_by([.platform.os, .platform.architecture])
-}' "$descriptors"/*.json > "$layout/index.json"
+}' "$descriptors"/*.json > "$merged_index"
 
-manifest_count=$(jq '.manifests | length' "$layout/index.json")
-amd64_count=$(jq '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length' "$layout/index.json")
-arm64_count=$(jq '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length' "$layout/index.json")
+manifest_count=$(jq '.manifests | length' "$merged_index")
+amd64_count=$(jq '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length' "$merged_index")
+arm64_count=$(jq '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length' "$merged_index")
 if [ "$manifest_count" -ne 2 ] || [ "$amd64_count" -ne 1 ] || [ "$arm64_count" -ne 1 ]; then
-  echo "error: expected exactly one linux/amd64 and one linux/arm64 image manifest, found: $(jq -c '[.manifests[].platform | "\(.os)/\(.architecture)"]' "$layout/index.json")" >&2
+  echo "error: expected exactly one linux/amd64 and one linux/arm64 image manifest, found: $(jq -c '[.manifests[].platform | "\(.os)/\(.architecture)"]' "$merged_index")" >&2
   exit 1
 fi
-for digest in $(jq -r '.manifests[].digest' "$layout/index.json"); do
+for digest in $(jq -r '.manifests[].digest' "$merged_index"); do
   if [ ! -f "$blobs/${digest#sha256:}" ]; then
     echo "error: merged OCI archive is missing blob $digest" >&2
     exit 1
   fi
 done
+
+# Store the multi-platform index as a nested image so skopeo can load one
+# platform with --override-arch and copy all platforms with --all.
+merged_index_hex=$(sha256sum "$merged_index" | awk '{ print $1 }')
+merged_index_size=$(wc -c < "$merged_index" | tr -d ' ')
+cp "$merged_index" "$blobs/$merged_index_hex"
+printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s","size":%s}]}\n' \
+  "$merged_index_hex" "$merged_index_size" > "$layout/index.json"
 
 mkdir -p -- "$(dirname -- "$output")"
 temp_output="$output.tmp.$$"

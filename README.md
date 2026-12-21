@@ -28,6 +28,8 @@ scripts/backup-restore.sh  Backs up and restores mail files, DKIM keys and sende
 scripts/cloudflare-dns.sh  Runs one Cloudflare DNS sync in the running container
 scripts/smoke-test.sh      Builds and runs an isolated Compose stack and runs all smoke checks
 scripts/e2e-test.sh        Alias for smoke-test.sh
+scripts/publish-image.sh   Pushes a tested image archive and checks digest preservation
+scripts/ghcr-retention.sh  Removes old GHCR package versions with only CI commit tags
 scripts/upgrade-test.sh    Tests an image upgrade on the same volumes and restores an old backup
 scripts/integration-test.sh Mail-server integration checks for a running Compose stack
 webmail/                    SvelteKit webmail app (adapter-node)
@@ -73,7 +75,7 @@ Portainer cannot reliably build an image from a Git stack. Use `docker-compose.y
      ```
 
      Run the command from a checkout of this repository on the Docker host. If Portainer manages a remote Docker host, build the image there or push it to a registry instead.
-   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On another architecture, build the image on that host.
+   - Or use the image published by CI for `linux/amd64` and `linux/arm64`. Pushes to the default branch publish `ghcr.io/<owner>/<repo>:latest`. Tag pushes also publish a matching image tag; characters that are not valid in image tags are replaced with `-`. The same tag works on both architectures. When Alpine's repository lacks a fixed `busybox` or `sqlite-libs` package for a supported architecture, the build compiles the missing package group from a pinned Alpine `aports` commit. It never installs a built package over a same or newer package from the Alpine repository, even after a later repository update removes the pinned version from the index. To rebuild and publish the image without a new commit, run the CI workflow manually from the default branch (**Actions → CI → Run workflow**). Manual runs publish only from the default branch, and the strict amd64 and arm64 scans still block publishing on any fixable HIGH or CRITICAL finding. Make the package public or add registry credentials in Portainer, and set `NANOMAIL_IMAGE=ghcr.io/<owner>/<repo>:latest` in the stack environment. On an architecture other than `linux/amd64` or `linux/arm64`, build the image on that host.
 
 2. In Portainer, open **Stacks → Add stack**:
    - For **Git repository**, select the repository and branch and keep **Compose path** as `docker-compose.yml`.
@@ -496,7 +498,7 @@ The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL
 
 ## Upgrade test
 
-The upgrade test starts the previous image, adds sample mail and a sender-list entry, backs up the data, then starts the new image on the same Compose volumes. It checks health and mail access, restores the old backup on the new image, and checks that the restore removed data written after the upgrade.
+The upgrade test starts the previous image, adds sample mail and a sender-list entry, backs up the data with the new image's backup script, then starts the new image on the same Compose volumes. It uses the new image's script so an older previous image with an older backup script can still be tested. It checks that the backup archive is a valid gzip tar archive and contains the sample mail, checks health and mail access, restores the old backup on the new image, and checks that the restore removed data written after the upgrade.
 
 Pull or build both images first, then run the script from the repository root:
 
@@ -506,7 +508,73 @@ NANOMAIL_NEW_IMAGE=nanomail:local \
 ./scripts/upgrade-test.sh
 ```
 
-The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. The scheduled **Scheduled image checks** workflow runs the image scan and this upgrade test with one pull of the published `:latest` image and one fresh build from the default branch.
+The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging.
+
+### Scheduled image checks
+
+The **Scheduled image checks** workflow runs daily and supports manual runs. A build job builds the fresh `linux/amd64` image once and passes it to the other jobs as an artifact. The scan job pulls both platforms of the published `:latest` image, scans them and the fresh image, and manages the scan issue. The upgrade job pulls only the published `linux/amd64` image on its own runner, so an arm64 pull or scan failure does not hide the upgrade test result. A separate watch job checks the Alpine aarch64 package index for the fixed `busybox` (`1.37.0-r24`), `busybox-binsh`, `ssl_client` and `sqlite-libs` (`3.49.2-r2`) packages. When Alpine has all of them, the watch job opens or updates the reminder issue `Remove Alpine arm64 package-building workaround` (until the workaround is removed) and checks the published arm64 image. If the image lacks the fixes or cannot be pulled, the watch job triggers CI on the default branch to rebuild and publish the image. No empty commit or push is needed. The arm64 scan stays strict.
+
+The workflow has one input, `test_scenario`, with these values:
+
+| `test_scenario` | What the workflow does |
+| --- | --- |
+| `none` (default) | Pulls and scans the published `linux/amd64` and `linux/arm64` images, builds a fresh `linux/amd64` image, and runs the upgrade and restore test. This is the normal run. |
+| `open` | Uses synthetic scan findings and skips all image work. Creates the test issue if no open test issue exists. |
+| `update` | Uses synthetic scan findings and skips all image work. Updates the open test issue with new synthetic findings. |
+| `close` | Uses synthetic scan findings with no findings and skips all image work. Closes the open test issue. |
+
+If a normal build, scan, Alpine watch or upgrade job fails, the workflow opens a separate issue titled `Scheduled image checks failed`, or updates the open issue with the new run link and failed job and step names. For example, a missing arm64 manifest makes the scan job fail, so the workflow opens or updates this issue. The failure report skips synthetic `open`, `update` and `close` test runs.
+
+The `open`, `update` and `close` modes do not touch the real scan issue. They use a separate issue titled `Scheduled image scan test issue`. Each run fails if the test issue is not in the expected state:
+
+1. Run `open` when no open test issue exists. It creates the test issue with synthetic `linux/amd64` and `linux/arm64` findings.
+2. Run `update` while the test issue is open. It replaces the body with new synthetic findings.
+3. Run `close` while the test issue is open. It sees no findings and closes the test issue with a comment.
+
+To run a test from the GitHub web interface, open **Actions → Scheduled image checks → Run workflow**, select the `main` branch, choose the `test_scenario` value, and click **Run workflow**.
+
+To run a test with the GitHub CLI, use one of these commands from the repository root:
+
+```bash
+gh workflow run scheduled-image-checks.yml --ref main -f test_scenario=open
+gh workflow run scheduled-image-checks.yml --ref main -f test_scenario=update
+gh workflow run scheduled-image-checks.yml --ref main -f test_scenario=close
+```
+
+Run the commands in that order. Wait for each run to finish before you start the next one.
+
+### Publish digest test
+
+CI builds `linux/amd64` on an amd64 GitHub-hosted runner and `linux/arm64` on a native `ubuntu-24.04-arm` GitHub-hosted runner. It merges the tested platform images into one multi-architecture archive before the publish steps.
+
+Every publish run first tests the publish logic against a temporary local registry. The job starts a temporary registry on `localhost:5000` and pushes two temporary tags with `scripts/publish-image.sh`. The script checks that the buildx platform digests match the published platform digests and that both tags have the same registry digest. Only after this check passes does the job log in to GitHub Container Registry and push the real tags. The temporary registry and tags exist only during the job.
+
+CI also tests the scan gate on every run. It builds a small `linux/arm64` test image with old BusyBox package records, runs the same strict Trivy settings on it, and fails the job if the scan does not fail on a fixable HIGH or CRITICAL finding. A test also checks that the arm64 scan settings stay strict, that no Trivy ignore files exist, and that publish steps stay behind the scans.
+
+The CI workflow also has a `publish_test` input for manual runs. Enable `publish_test` to run only the local registry digest test without a real release. The CI job skips the GitHub Container Registry login and the real publish when `publish_test` is enabled. This works from any branch.
+
+From the GitHub web interface, open **Actions → CI → Run workflow**, select the branch, enable `Test publish digest checks against a local registry`, and click **Run workflow**.
+
+From the GitHub CLI, run:
+
+```bash
+gh workflow run ci.yml --ref main -f publish_test=true
+```
+
+### GHCR retention cleanup
+
+The **GHCR retention cleanup** workflow runs every Sunday and supports manual runs. It lists the versions of the `nanomail` container package and keeps:
+
+- the newest 10 package versions;
+- every version with a non-commit tag, such as `latest` or a release tag.
+
+It deletes older versions whose only tags are 40-character commit tags created by CI. GHCR deletes whole package versions, so a kept release version keeps all of its tags, including its commit tag. The workflow runs `scripts/ghcr-retention.sh` with the repository `GITHUB_TOKEN` and the `packages: write` permission.
+
+To preview a manual cleanup without deleting anything, enable `dry_run`. The `keep_newest` input changes how many newest versions are kept.
+
+```bash
+gh workflow run ghcr-retention.yml --ref main -f dry_run=true -f keep_newest=10
+```
 
 ## Integration tests
 

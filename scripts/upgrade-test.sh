@@ -1,8 +1,9 @@
 #!/bin/sh
 # NanoMail image upgrade test.
 # Starts the previous image, adds sample mail and a sender-list entry, backs up
-# the data, starts the new image on the same volumes, checks health and mail
-# access, then restores the old backup on the new image.
+# the data with the new image's backup script, starts the new image on the same
+# volumes, checks health and mail access, then restores the old backup on the
+# new image.
 #
 # Usage:
 #   NANOMAIL_PREVIOUS_IMAGE=<image> NANOMAIL_NEW_IMAGE=<image> ./scripts/upgrade-test.sh
@@ -53,6 +54,7 @@ run_id=$(date +%s)-$$
 project="nanomail-upgrade-$run_id"
 container="nanomail-upgrade-$run_id"
 archive_dir=
+script_container=
 
 # Do not read the host's .env file or touch a running stack's image, container
 # or volumes. Compose interpolates these values from the environment.
@@ -100,9 +102,12 @@ compose() {
 }
 
 cleanup() {
-  status=$?
+  cleanup_status=$?
   trap - EXIT INT TERM
-  if [ "$status" -ne 0 ]; then
+  if [ -n "$script_container" ]; then
+    docker rm -f "$script_container" >/dev/null 2>&1 || true
+  fi
+  if [ "$cleanup_status" -ne 0 ]; then
     echo "== Container logs (last 100 lines)" >&2
     (compose logs --tail 100 mailserver || true) >&2
   fi
@@ -114,28 +119,28 @@ cleanup() {
       rm -rf -- "$archive_dir"
     fi
   fi
-  exit "$status"
+  exit "$cleanup_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 wait_for_health() {
-  stage=$1
-  deadline=$(( $(date +%s) + upgrade_timeout ))
+  health_stage=$1
+  health_deadline=$(( $(date +%s) + upgrade_timeout ))
   while :; do
-    state=$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)
-    if [ "$state" = "exited" ] || [ "$state" = "dead" ]; then
-      echo "error: container $container stopped before becoming healthy ($stage)" >&2
+    health_state=$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)
+    if [ "$health_state" = "exited" ] || [ "$health_state" = "dead" ]; then
+      echo "error: container $container stopped before becoming healthy ($health_stage)" >&2
       exit 1
     fi
-    if [ "$state" = "running" ] \
+    if [ "$health_state" = "running" ] \
       && docker exec "$container" wget -q -O /dev/null http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
-      echo "== Health endpoint is ready ($stage)"
+      echo "== Health endpoint is ready ($health_stage)"
       return 0
     fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "error: health endpoint did not become ready within ${upgrade_timeout}s ($stage)" >&2
+    if [ "$(date +%s)" -ge "$health_deadline" ]; then
+      echo "error: health endpoint did not become ready within ${upgrade_timeout}s ($health_stage)" >&2
       exit 1
     fi
     sleep 2
@@ -143,19 +148,19 @@ wait_for_health() {
 }
 
 verify_running_image() {
-  expected_image=$1
-  expected_id=$(docker image inspect --format '{{.Id}}' "$expected_image")
-  actual_id=$(docker inspect --format '{{.Image}}' "$container")
-  if [ "$actual_id" != "$expected_id" ]; then
-    echo "error: container $container runs image ID $actual_id, expected $expected_id ($expected_image)" >&2
+  verify_image=$1
+  verify_expected_id=$(docker image inspect --format '{{.Id}}' "$verify_image")
+  verify_actual_id=$(docker inspect --format '{{.Image}}' "$container")
+  if [ "$verify_actual_id" != "$verify_expected_id" ]; then
+    echo "error: container $container runs image ID $verify_actual_id, expected $verify_expected_id ($verify_image)" >&2
     exit 1
   fi
-  echo "== Container $container runs $expected_image"
+  echo "== Container $container runs $verify_image"
 }
 
 write_sample_mail() {
-  sample_name=$1
-  docker exec -i "$container" env SAMPLE_NAME="$sample_name" sh -s <<'SH'
+  sample_mail_name=$1
+  docker exec -i "$container" env SAMPLE_NAME="$sample_mail_name" sh -s <<'SH'
 set -eu
 mkdir -p /var/mail/vmail/postmaster/new /var/mail/vmail/postmaster/cur /var/mail/vmail/postmaster/tmp
 file="/var/mail/vmail/postmaster/new/$SAMPLE_NAME"
@@ -167,32 +172,32 @@ SH
 }
 
 assert_mail_access() {
-  mail_path=$1
-  expected_token=$2
-  stage=$3
-  if ! mail_body=$(docker exec --user vmail "$container" cat "$mail_path" 2>/dev/null); then
-    echo "error: sample mail is not readable by vmail ($stage)" >&2
+  access_mail_path=$1
+  access_expected_token=$2
+  access_stage=$3
+  if ! access_mail_body=$(docker exec --user vmail "$container" cat "$access_mail_path" 2>/dev/null); then
+    echo "error: sample mail is not readable by vmail ($access_stage)" >&2
     exit 1
   fi
-  case "$mail_body" in
-    *"NanoMail upgrade sample $expected_token"*) ;;
+  case "$access_mail_body" in
+    *"NanoMail upgrade sample $access_expected_token"*) ;;
     *)
-      echo "error: sample mail content does not match ($stage)" >&2
+      echo "error: sample mail content does not match ($access_stage)" >&2
       exit 1
       ;;
   esac
-  echo "== Sample mail is readable by vmail ($stage)"
+  echo "== Sample mail is readable by vmail ($access_stage)"
 }
 
 add_map_entry() {
-  map_entry=$1
-  docker exec "$container" env MAP_ENTRY="$map_entry" sh -c \
+  add_map_value=$1
+  docker exec "$container" env MAP_ENTRY="$add_map_value" sh -c \
     'printf "%s\n" "$MAP_ENTRY" >> /var/lib/rspamd-maps/user/user-whitelist.map'
 }
 
 map_contains() {
-  map_entry=$1
-  docker exec "$container" env MAP_ENTRY="$map_entry" sh -c \
+  contains_map_value=$1
+  docker exec "$container" env MAP_ENTRY="$contains_map_value" sh -c \
     'grep -Fq "$MAP_ENTRY" /var/lib/rspamd-maps/user/user-whitelist.map'
 }
 
@@ -202,6 +207,7 @@ dkim_checksum() {
 
 archive_dir=$(mktemp -d)
 archive="$archive_dir/nanomail-upgrade-backup.tar.gz"
+archive_listing="$archive_dir/archive-list.txt"
 sample_name="upgrade-$run_id"
 post_sample_name="upgrade-after-$run_id"
 sample_path="/var/mail/vmail/postmaster/new/$sample_name"
@@ -238,18 +244,31 @@ if [ -z "$dkim_before" ]; then
   exit 1
 fi
 
-echo "== Backing up the previous image data"
+# Copy the new image's backup script through the host so the previous image
+# container can run it without changing its image.
+echo "== Copying the backup script from the new image"
+script_container="nanomail-upgrade-script-$run_id"
+docker create --name "$script_container" "$new_image" >/dev/null
+if ! docker cp "$script_container:/usr/local/bin/backup-restore.sh" "$archive_dir/backup-restore.sh"; then
+  echo "error: new image $new_image does not contain /usr/local/bin/backup-restore.sh" >&2
+  exit 1
+fi
+docker rm "$script_container" >/dev/null
+script_container=
+docker cp "$archive_dir/backup-restore.sh" "$container:/tmp/nanomail-backup-restore.sh"
+docker exec "$container" chmod 755 /tmp/nanomail-backup-restore.sh
+echo "== Backing up the previous image data with the new image backup script"
 compose exec -T mailserver env NANOMAIL_BACKUP_IN_CONTAINER=1 \
-  /usr/local/bin/backup-restore.sh backup - > "$archive"
+  /tmp/nanomail-backup-restore.sh backup - > "$archive"
 if [ ! -s "$archive" ]; then
   echo "error: backup archive is empty" >&2
   exit 1
 fi
-if ! tar -tzf "$archive" >/dev/null 2>&1; then
+if ! tar -tzf "$archive" > "$archive_listing" 2>/dev/null; then
   echo "error: backup archive is not a valid gzip-compressed tar archive" >&2
   exit 1
 fi
-if ! tar -tzf "$archive" | grep -Fq "var/mail/vmail/postmaster/new/$sample_name"; then
+if ! grep -Fq "var/mail/vmail/postmaster/new/$sample_name" "$archive_listing"; then
   echo "error: backup archive does not contain the sample mail" >&2
   exit 1
 fi

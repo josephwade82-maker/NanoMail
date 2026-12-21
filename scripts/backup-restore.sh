@@ -137,7 +137,7 @@ normalize_path() {
     */../*) die "path must not contain '..': $1" ;;
   esac
   case "$p" in
-    /|/var|/var/mail|/var/lib|/var/lib/rspamd|/var/lib/rspamd-maps)
+    /|/var|/var/mail|/var/lib|/var/lib/rspamd)
       die "unsafe path: $1"
       ;;
   esac

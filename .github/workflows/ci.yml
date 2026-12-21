@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_test:
+        description: 'Test publish digest checks against a local registry (no release publish)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,10 +23,10 @@ jobs:
         working-directory: webmail
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.x'
 
@@ -51,7 +57,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes shellcheck
@@ -59,20 +65,75 @@ jobs:
       - name: Check shell scripts
         run: shellcheck scripts/*.sh docker/*.sh
 
+  image-arm64:
+    name: Build linux/arm64 image natively
+    # GitHub-hosted, ephemeral arm64 runner. Use the versioned label because
+    # GitHub does not provide an ubuntu-latest-arm label.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Confirm native arm64 runner
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          if [ "$arch" != "aarch64" ]; then
+            echo "::error::Expected a native arm64 runner (aarch64), got $arch." >&2
+            exit 1
+          fi
+          echo "Build runner architecture: $arch"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build linux/arm64 Docker image archive
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nanomail-arm64.tar"
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --output "type=oci,dest=$archive" \
+            .
+          if [ ! -s "$archive" ]; then
+            echo "::error::linux/arm64 image archive was not created." >&2
+            exit 1
+          fi
+          echo "Built linux/arm64 image archive: $archive"
+
+      - name: Upload linux/arm64 image archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nanomail-image-arm64
+          path: ${{ runner.temp }}/nanomail-arm64.tar
+          retention-days: 1
+
   image:
     name: Build, scan, smoke test and publish multi-architecture image
     needs:
       - webmail-checks
       - shellcheck
+      - image-arm64
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    concurrency:
+      group: ci-image-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # QEMU is only used for the arm64 runtime checks below. Both images are
+      # built natively: linux/amd64 on this runner and linux/arm64 in image-arm64.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
@@ -84,25 +145,41 @@ jobs:
       - name: Validate Docker Compose config
         run: docker compose --profile cloudflare-tunnel config
 
-      - name: Build multi-architecture Docker image once
+      - name: Build linux/amd64 Docker image archive
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          archive="$RUNNER_TEMP/nanomail-image.tar"
+          archive="$RUNNER_TEMP/nanomail-amd64.tar"
           docker buildx build \
-            --platform linux/amd64,linux/arm64 \
+            --platform linux/amd64 \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --output "type=oci,dest=$archive" \
             .
           if [ ! -s "$archive" ]; then
-            echo "::error::Multi-architecture image archive was not created." >&2
+            echo "::error::linux/amd64 image archive was not created." >&2
             exit 1
           fi
           echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "AMD64_IMAGE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "Built linux/amd64 image archive: $archive"
+
+      - name: Download linux/arm64 image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nanomail-image-arm64
+          path: ${{ runner.temp }}/arm64-image
+
+      - name: Merge native amd64 and arm64 image archives
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nanomail-image.tar"
+          ./scripts/merge-oci-archives.sh "$archive" \
+            "$AMD64_IMAGE_ARCHIVE" \
+            "$RUNNER_TEMP/arm64-image/nanomail-arm64.tar"
           echo "IMAGE_ARCHIVE=$archive" >> "$GITHUB_ENV"
-          echo "Built linux/amd64 and linux/arm64 image archive: $archive"
+          echo "Built combined linux/amd64 and linux/arm64 image archive: $archive"
 
       - name: Install skopeo
         run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes skopeo
@@ -142,6 +219,23 @@ jobs:
             fi
           done
 
+      - name: Check arm64 runtime binaries
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm64 --entrypoint sh nanomail:ci-arm64 -c '
+            set -eu
+            arch=$(node -p "process.arch")
+            if [ "$arch" != "arm64" ]; then
+              echo "Node.js architecture is $arch, expected arm64." >&2
+              exit 1
+            fi
+            node --version
+            redis-server --version
+            rspamd --version
+            smtpd -h 2>&1 | grep -Eqi "opensmtpd|usage: smtpd"
+            echo "arm64 runtime binaries ran successfully."
+          '
+
       - name: Scan amd64 image for vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
@@ -162,6 +256,54 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
 
+      - name: Build vulnerable arm64 image for Trivy gate test
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --tag nanomail:trivy-gate-arm64 \
+            --load \
+            .github/fixtures/trivy-gate
+          arch=$(docker image inspect --format '{{.Architecture}}' nanomail:trivy-gate-arm64)
+          if [ "$arch" != "arm64" ]; then
+            echo "::error::Trivy gate test image architecture is $arch, expected arm64." >&2
+            exit 1
+          fi
+
+      - name: Confirm strict scan rejects a vulnerable arm64 test image
+        id: trivy-gate
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        with:
+          image-ref: nanomail:trivy-gate-arm64
+          format: json
+          output: trivy-gate-test.json
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Verify the Trivy gate failed on the vulnerable arm64 test image
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.trivy-gate.outcome }}" != "failure" ]; then
+            echo "::error::Strict Trivy scan did not fail on the vulnerable arm64 test image." >&2
+            exit 1
+          fi
+          findings=$(jq '
+            [.Results[]? | .Vulnerabilities[]?
+             | select((.FixedVersion // "") != "" and (.Severity == "HIGH" or .Severity == "CRITICAL"))]
+            | unique_by([.PkgName, .InstalledVersion, .VulnerabilityID])
+            | length
+          ' trivy-gate-test.json)
+          if [ "$findings" -lt 1 ]; then
+            echo "::error::The Trivy gate test report has no fixable HIGH or CRITICAL findings." >&2
+            exit 1
+          fi
+          echo "Strict arm64 Trivy gate failed as expected with $findings fixable HIGH or CRITICAL finding(s)."
+
       - name: Run smoke test on the amd64 image
         env:
           NANOMAIL_SMOKE_IMAGE: nanomail:ci-amd64
@@ -178,13 +320,48 @@ jobs:
           fi
           echo "The scanned amd64 image and the arm64 image are unchanged."
 
+      - name: Start temporary local registry for publish preflight
+        if: (github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || inputs.publish_test == true))
+        run: |
+          set -euo pipefail
+          docker run -d --name nanomail-publish-test-registry -p 127.0.0.1:5000:5000 \
+            registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          for _ in {1..30}; do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then
+              echo "Local test registry is ready at http://127.0.0.1:5000."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::The local test registry did not start." >&2
+          docker logs nanomail-publish-test-registry >&2 || true
+          exit 1
+
+      - name: Test publish logic against the local registry
+        if: (github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || inputs.publish_test == true))
+        env:
+          PUBLISH_TLS_VERIFY: 'false'
+          PUBLISH_SUMMARY_TITLE: Publish test image (local registry)
+        run: |
+          set -euo pipefail
+          amd64_id=$(docker image inspect --format '{{.Id}}' nanomail:ci-amd64)
+          arm64_id=$(docker image inspect --format '{{.Id}}' nanomail:ci-arm64)
+          if [ "$amd64_id" != "$TESTED_IMAGE_ID" ] || [ "$arm64_id" != "$ARM64_IMAGE_ID" ]; then
+            echo "::error::Refusing to test publish: a tested image changed after the scans and smoke test." >&2
+            exit 1
+          fi
+          test_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ./scripts/publish-image.sh "$IMAGE_ARCHIVE" localhost:5000/nanomail \
+            "test-$test_id" "test-$test_id-2"
+          echo "Publish test passed: both tags preserved the built platform digests and match each other."
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))
+        if: ((github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && !(github.event_name == 'workflow_dispatch' && inputs.publish_test == true)
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Publish the tested multi-architecture image
         id: publish
-        if: github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))
+        if: ((github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/'))) || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && !(github.event_name == 'workflow_dispatch' && inputs.publish_test == true)
         run: |
           set -euo pipefail
           amd64_id=$(docker image inspect --format '{{.Id}}' nanomail:ci-amd64)
@@ -193,66 +370,12 @@ jobs:
             echo "::error::Refusing to publish: a tested image changed after the scans and smoke test." >&2
             exit 1
           fi
-          authfile="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
-          oci_platform_digest() {
-            arch=$1
-            manifest_json=$(tar -xOf "$IMAGE_ARCHIVE" index.json)
-            for _ in 1 2 3; do
-              digest=$(printf '%s' "$manifest_json" | jq -r --arg arch "$arch" '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else empty end')
-              if [ -n "$digest" ]; then
-                printf '%s\n' "$digest"
-                return 0
-              fi
-              next=$(printf '%s' "$manifest_json" | jq -r '.manifests[0].digest // empty')
-              if [ -z "$next" ]; then
-                break
-              fi
-              manifest_json=$(tar -xOf "$IMAGE_ARCHIVE" "blobs/sha256/${next#sha256:}")
-            done
-            echo "::error::Could not find the linux/$arch manifest digest in $IMAGE_ARCHIVE." >&2
-            return 1
-          }
-          built_amd64=$(oci_platform_digest amd64)
-          built_arm64=$(oci_platform_digest arm64)
-          tags=("$IMAGE:${GITHUB_SHA}")
+          tags=("${GITHUB_SHA}")
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             tag=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/[^A-Za-z0-9_.-]/-/g; s/^[^A-Za-z0-9]*//' | cut -c1-128)
             [ -n "$tag" ] || tag="${GITHUB_SHA:0:12}"
-            tags+=("$IMAGE:$tag")
+            tags+=("$tag")
           else
-            tags+=("$IMAGE:latest")
+            tags+=("latest")
           fi
-          digest=""
-          for tag in "${tags[@]}"; do
-            digestfile=$(mktemp)
-            skopeo copy --all --authfile "$authfile" --digestfile "$digestfile" \
-              "oci-archive:$IMAGE_ARCHIVE" "docker://$tag"
-            push_digest=$(cat "$digestfile")
-            rm -f -- "$digestfile"
-            if [ -z "$push_digest" ]; then
-              echo "::error::Could not read the registry digest for $tag." >&2
-              exit 1
-            fi
-            index_json=$(skopeo inspect --raw --authfile "$authfile" "docker://$tag")
-            published_amd64=$(printf '%s' "$index_json" | jq -r '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else empty end')
-            published_arm64=$(printf '%s' "$index_json" | jq -r '[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] | if length == 1 then .[0] else empty end')
-            if [ "$published_amd64" != "$built_amd64" ] || [ "$published_arm64" != "$built_arm64" ]; then
-              echo "::error::Published platform digests for $tag do not match the tested build." >&2
-              exit 1
-            fi
-            if [ -z "$digest" ]; then
-              digest="$push_digest"
-            elif [ "$digest" != "$push_digest" ]; then
-              echo "::error::The registry digest for $tag differs from the first pushed tag." >&2
-              exit 1
-            fi
-            echo "Published $tag as $digest with linux/amd64 and linux/arm64"
-          done
-          {
-            echo "### Published image"
-            echo
-            echo "- Image: \`$IMAGE\`"
-            echo "- Digest: \`$IMAGE@$digest\`"
-            echo "- Platforms: \`linux/amd64\` (\`$built_amd64\`), \`linux/arm64\` (\`$built_arm64\`)"
-            echo "- Commit: \`$GITHUB_SHA\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          ./scripts/publish-image.sh "$IMAGE_ARCHIVE" "$IMAGE" "${tags[@]}"

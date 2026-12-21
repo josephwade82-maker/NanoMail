@@ -1,0 +1,41 @@
+name: GHCR retention cleanup
+
+on:
+  schedule:
+    - cron: '43 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      keep_newest:
+        description: 'Number of newest package versions to keep'
+        type: string
+        default: '10'
+      dry_run:
+        description: 'Show versions that would be deleted without deleting them'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-retention
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Remove old CI commit tags from GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Clean up old GHCR package versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_KEEP_NEWEST: ${{ inputs.keep_newest || '10' }}
+          GHCR_DRY_RUN: ${{ inputs.dry_run == true }}
+        run: ./scripts/ghcr-retention.sh

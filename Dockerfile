@@ -83,10 +83,10 @@ RUN set -eu; \
       mkdir -p /var/cache/distfiles; \
       chown builder:abuild /var/cache/distfiles /out; \
       chmod g+w /var/cache/distfiles; \
-      su builder -s /bin/sh -c 'HOME=/home/builder abuild-keygen -a -n'; \
+      su builder -s /bin/sh -c 'HOME=/home/builder ABUILD_USERDIR=/home/builder/.abuild abuild-keygen -a -n'; \
       cp /home/builder/.abuild/*.rsa.pub /etc/apk/keys/; \
       chmod 644 /etc/apk/keys/*.rsa.pub; \
-      su builder -s /bin/sh -c "HOME=/home/builder APORTS_COMMIT='$APORTS_COMMIT' /usr/local/bin/build-alpine-security-fixes.sh $groups"; \
+      su builder -s /bin/sh -c "HOME=/home/builder ABUILD_USERDIR=/home/builder/.abuild APORTS_COMMIT='$APORTS_COMMIT' /usr/local/bin/build-alpine-security-fixes.sh $groups"; \
     else \
       echo "The Alpine repository already has the fixed packages."; \
     fi

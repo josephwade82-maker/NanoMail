@@ -524,7 +524,7 @@ The workflow has one input, `test_scenario`, with these values:
 | `update` | Uses synthetic scan findings and skips all image work. Updates the open test issue with new synthetic findings. |
 | `close` | Uses synthetic scan findings with no findings and skips all image work. Closes the open test issue. |
 
-If a normal build, scan, Alpine watch or upgrade job fails, the workflow opens a separate issue titled `Scheduled image checks failed`, or updates the open issue with the new run link and failed job and step names. For example, a missing arm64 manifest makes the scan job and the arm64 upgrade job fail, so the workflow opens or updates this issue. The failure report skips synthetic `open`, `update` and `close` test runs.
+If a normal build, scan, Alpine watch or upgrade job fails, the workflow opens a separate issue titled `Scheduled image checks failed`, or updates the open issue with the new run link and failed job and step names. For example, a missing arm64 manifest makes the scan job and the arm64 upgrade job fail, so the workflow opens or updates this issue. When a later normal run succeeds, the workflow closes the open failure issue with a comment that links to the successful workflow run. The failure report skips synthetic `open`, `update` and `close` test runs, and these test runs do not close the failure issue.
 
 The `open`, `update` and `close` modes do not touch the real scan issue. They use a separate issue titled `Scheduled image scan test issue`. Each run fails if the test issue is not in the expected state:
 

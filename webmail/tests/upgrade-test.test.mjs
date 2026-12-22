@@ -21,6 +21,10 @@ const imageIds = {
   '${PREVIOUS_IMAGE}': 'sha256:previous-image',
   '${NEW_IMAGE}': 'sha256:new-image'
 };
+const imageArchitectures = {
+  '${PREVIOUS_IMAGE}': 'amd64',
+  '${NEW_IMAGE}': 'amd64'
+};
 const logPath = process.env.DOCKER_LOG;
 const statePath = process.env.DOCKER_STUB_STATE;
 const argv = process.argv.slice(2);
@@ -222,7 +226,12 @@ if (cmd === 'image') {
   } else {
     image = rest[1];
   }
-  if (format && format.includes('.Id')) process.stdout.write(imageId(image) + '\\n');
+  if (format && format.includes('.Architecture')) {
+    if (!(image in imageArchitectures)) fail('unknown image: ' + image);
+    process.stdout.write(imageArchitectures[image] + '\\n');
+  } else if (format && format.includes('.Id')) {
+    process.stdout.write(imageId(image) + '\\n');
+  }
   process.exit(0);
 }
 if (cmd === 'inspect') {
@@ -295,6 +304,7 @@ function runUpgradeTest(stub) {
       ...process.env,
       NANOMAIL_PREVIOUS_IMAGE: PREVIOUS_IMAGE,
       NANOMAIL_NEW_IMAGE: NEW_IMAGE,
+      NANOMAIL_UPGRADE_ARCH: 'amd64',
       NANOMAIL_UPGRADE_TIMEOUT: '5',
       NANOMAIL_UPGRADE_KEEP: '0',
       PATH: `${stub.binDir}:${process.env.PATH}`,
@@ -316,6 +326,28 @@ async function readEvents(stub) {
     .filter(Boolean)
     .map((line) => JSON.parse(line));
 }
+
+test('upgrade test rejects an image with the wrong architecture', { timeout: 20000 }, async (t) => {
+  const stub = await createStub(t);
+  const result = spawnSync('sh', [SCRIPT_PATH], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      NANOMAIL_PREVIOUS_IMAGE: PREVIOUS_IMAGE,
+      NANOMAIL_NEW_IMAGE: NEW_IMAGE,
+      NANOMAIL_UPGRADE_ARCH: 'arm64',
+      NANOMAIL_UPGRADE_TIMEOUT: '5',
+      NANOMAIL_UPGRADE_KEEP: '0',
+      PATH: `${stub.binDir}:${process.env.PATH}`,
+      DOCKER_LOG: stub.logPath,
+      DOCKER_STUB_STATE: stub.statePath
+    },
+    encoding: 'utf8',
+    timeout: 20000
+  });
+  assert.equal(result.status, 2, `upgrade test failed to reject the wrong architecture:\n${result.stderr}\n${result.stdout}`);
+  assert.match(result.stderr, /image nanomail:published-amd64 architecture is amd64, expected arm64/);
+});
 
 test('upgrade test copies the new-image backup script and checks mail after restore', { timeout: 20000 }, async (t) => {
   const stub = await createStub(t);

@@ -9,17 +9,6 @@ const WORKFLOWS_DIR = path.join(REPO_ROOT, '.github/workflows');
 const CI_WORKFLOW = path.join(WORKFLOWS_DIR, 'ci.yml');
 const GATE_FIXTURE_DIR = path.join(REPO_ROOT, '.github/fixtures/trivy-gate');
 const TRIVY_ACTION = /uses: aquasecurity\/trivy-action@[0-9a-f]{40}(?:\s|$)/;
-const ARM64_TRIVY_IGNORE = '.github/trivyignore-arm64.yaml';
-const ARM64_TRIVY_IGNORE_PATH = path.join(REPO_ROOT, ARM64_TRIVY_IGNORE);
-const ARM64_TRIVY_IGNORE_IDS = [
-  'CVE-2026-11822',
-  'CVE-2026-11824',
-  'CVE-2026-119373',
-  'CVE-2026-119374',
-  'CVE-2026-119379',
-  'CVE-2026-124747',
-  'CVE-2026-38754'
-];
 
 function indentation(line) {
   return line.match(/^ */)[0].length;
@@ -95,7 +84,6 @@ function assertStrictTrivyInputs(stepBlock, expected) {
     'image-ref': expected.imageRef,
     format: expected.format,
     ...(expected.output ? { output: expected.output } : {}),
-    ...(expected.trivyignores ? { trivyignores: expected.trivyignores } : {}),
     'exit-code': '1',
     'ignore-unfixed': 'true',
     'vuln-type': 'os,library',
@@ -132,12 +120,12 @@ test('CI builds arm64 natively and scans it with the strict Trivy gate', async (
   assert.match(imageJob, /docker-daemon:nanomail:ci-arm64/);
   assert.match(imageJob, /\[ "\$arm64_arch" != "arm64" \]/);
 
-  for (const [name, imageRef, trivyignores] of [
+  for (const [name, imageRef] of [
     ['Scan amd64 image for vulnerabilities', 'nanomail:ci-amd64'],
-    ['Scan arm64 image for vulnerabilities', 'nanomail:ci-arm64', ARM64_TRIVY_IGNORE]
+    ['Scan arm64 image for vulnerabilities', 'nanomail:ci-arm64']
   ]) {
     const step = getStep(imageJob, name);
-    assertStrictTrivyInputs(step, { imageRef, format: 'table', trivyignores });
+    assertStrictTrivyInputs(step, { imageRef, format: 'table' });
     assert.doesNotMatch(step, /^\s+continue-on-error:/m, `${name} must not ignore scan failures`);
     assert.equal(getIfLines(step).length, 0, `${name} must always run on this job`);
   }
@@ -262,17 +250,13 @@ test('CI keeps scans ahead of publish and does not ignore scan failures', async 
   }
 });
 
-test('CI limits the arm64 Trivy exception to busybox and sqlite-libs findings and expires it automatically', async () => {
+test('CI scans all images strictly without a Trivy ignore file', async () => {
   const workflow = await fs.readFile(CI_WORKFLOW, 'utf8');
   const imageJob = getJob(workflow, 'image');
 
-  assert.equal(
-    getWithInputs(getStep(imageJob, 'Scan arm64 image for vulnerabilities')).trivyignores,
-    ARM64_TRIVY_IGNORE
-  );
-
   for (const name of [
     'Scan amd64 image for vulnerabilities',
+    'Scan arm64 image for vulnerabilities',
     'Confirm strict scan rejects a vulnerable arm64 test image'
   ]) {
     const step = getStep(imageJob, name);
@@ -287,11 +271,7 @@ test('CI limits the arm64 Trivy exception to busybox and sqlite-libs findings an
     .split('\n')
     .filter((line) => /trivyignore|ignorefile|ignore-policy/i.test(line))
     .map((line) => line.trim());
-  assert.deepEqual(
-    ignoreSettings,
-    [`trivyignores: ${ARM64_TRIVY_IGNORE}`],
-    'only the arm64 scan step may use the temporary ignore file'
-  );
+  assert.deepEqual(ignoreSettings, [], 'no CI step may use a Trivy ignore file');
 
   for (const name of await fs.readdir(WORKFLOWS_DIR)) {
     if (name === 'ci.yml') {
@@ -302,34 +282,12 @@ test('CI limits the arm64 Trivy exception to busybox and sqlite-libs findings an
   }
 
   const files = await listRepoFiles(REPO_ROOT);
-  const unexpectedIgnoreFiles = files.filter((file) => {
-    const base = path.basename(file);
-    return /trivyignore/i.test(base) && file !== ARM64_TRIVY_IGNORE;
-  });
-  assert.deepEqual(unexpectedIgnoreFiles, [], 'only the arm64 YAML ignore file may exist');
+  const ignoreFiles = files.filter((file) => /trivyignore/i.test(path.basename(file)));
+  assert.deepEqual(ignoreFiles, [], 'no Trivy ignore files may exist');
 
   const forbidden = files.filter((file) => {
     const base = path.basename(file);
     return /^\.?trivyignore(\.ya?ml)?$/i.test(base) || /^trivy\.ya?ml$/i.test(base);
   });
   assert.deepEqual(forbidden, [], 'Trivy ignore or config files weaken the scan gate');
-
-  const ignoreContent = await fs.readFile(ARM64_TRIVY_IGNORE_PATH, 'utf8');
-  assert.match(ignoreContent, /^vulnerabilities:\s*$/m);
-  const entries = ignoreContent.split(/^  - id: /m).slice(1);
-  const ids = entries.map((entry) => entry.split('\n')[0].trim()).sort();
-  assert.deepEqual(ids, [...ARM64_TRIVY_IGNORE_IDS].sort());
-
-  for (const entry of entries) {
-    const [idLine, ...lines] = entry.split('\n');
-    const id = idLine.trim();
-    const body = lines.join('\n');
-    assert.match(id, /^CVE-\d{4}-\d+$/, `invalid vulnerability ID: ${id}`);
-    assert.match(body, /^    statement: \S.+$/m, `${id} must have a statement`);
-    const expiry = body.match(/^    expired_at: (\d{4}-\d{2}-\d{2})$/m);
-    assert.ok(expiry, `${id} must have an expired_at date`);
-    const [year, month, day] = expiry[1].split('-').map(Number);
-    const parsed = new Date(Date.UTC(year, month - 1, day));
-    assert.equal(parsed.toISOString().slice(0, 10), expiry[1], `${id} expired_at must be a valid date`);
-  }
 });

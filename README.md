@@ -508,22 +508,22 @@ NANOMAIL_NEW_IMAGE=nanomail:local \
 ./scripts/upgrade-test.sh
 ```
 
-The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging.
+The script uses an isolated Compose project with a 256 MB mail filesystem. It does not read `.env` or touch a running stack. Set `NANOMAIL_UPGRADE_KEEP=1` to keep the test stack and backup archive for debugging. Set `NANOMAIL_UPGRADE_ARCH=amd64` or `NANOMAIL_UPGRADE_ARCH=arm64` to fail if the previous image or the new image has a different architecture.
 
 ### Scheduled image checks
 
-The **Scheduled image checks** workflow runs daily and supports manual runs. A build job builds the fresh `linux/amd64` image once and passes it to the other jobs as an artifact. The scan job pulls both platforms of the published `:latest` image, scans them and the fresh image, and manages the scan issue. The upgrade job pulls only the published `linux/amd64` image on its own runner, so an arm64 pull or scan failure does not hide the upgrade test result. A separate watch job checks the Alpine aarch64 package index for the fixed `busybox` (`1.37.0-r24`), `busybox-binsh`, `ssl_client` and `sqlite-libs` (`3.49.2-r2`) packages. When Alpine has all of them, the watch job opens or updates the reminder issue `Remove Alpine arm64 package-building workaround` (until the workaround is removed) and checks the published arm64 image. If the image lacks the fixes or cannot be pulled, the watch job triggers CI on the default branch to rebuild and publish the image. No empty commit or push is needed. The arm64 scan stays strict.
+The **Scheduled image checks** workflow runs daily and supports manual runs. A build job builds fresh `linux/amd64` and `linux/arm64` images natively and passes them to the other jobs as artifacts. The scan job pulls both platforms of the published `:latest` image, scans them and the fresh `linux/amd64` image, and manages the scan issue. The upgrade job runs on native `linux/amd64` and `linux/arm64` runners. Each architecture pulls its published `:latest` image, starts it on the same Compose volumes as the fresh image for that architecture, checks health, and tests backup and restore. The two architectures run as separate matrix jobs, so a failure on one architecture does not hide the upgrade test result on the other. A separate watch job checks the Alpine aarch64 package index for the fixed `busybox` (`1.37.0-r24`), `busybox-binsh`, `ssl_client` and `sqlite-libs` (`3.49.2-r2`) packages. When Alpine has all of them, the watch job opens or updates the reminder issue `Remove Alpine arm64 package-building workaround` (until the workaround is removed) and checks the published arm64 image. If the image lacks the fixes or cannot be pulled, the watch job triggers CI on the default branch to rebuild and publish the image. No empty commit or push is needed. The arm64 scan stays strict.
 
 The workflow has one input, `test_scenario`, with these values:
 
 | `test_scenario` | What the workflow does |
 | --- | --- |
-| `none` (default) | Pulls and scans the published `linux/amd64` and `linux/arm64` images, builds a fresh `linux/amd64` image, and runs the upgrade and restore test. This is the normal run. |
+| `none` (default) | Pulls and scans the published `linux/amd64` and `linux/arm64` images, builds fresh `linux/amd64` and `linux/arm64` images, and runs the upgrade and restore test on both architectures. This is the normal run. |
 | `open` | Uses synthetic scan findings and skips all image work. Creates the test issue if no open test issue exists. |
 | `update` | Uses synthetic scan findings and skips all image work. Updates the open test issue with new synthetic findings. |
 | `close` | Uses synthetic scan findings with no findings and skips all image work. Closes the open test issue. |
 
-If a normal build, scan, Alpine watch or upgrade job fails, the workflow opens a separate issue titled `Scheduled image checks failed`, or updates the open issue with the new run link and failed job and step names. For example, a missing arm64 manifest makes the scan job fail, so the workflow opens or updates this issue. The failure report skips synthetic `open`, `update` and `close` test runs.
+If a normal build, scan, Alpine watch or upgrade job fails, the workflow opens a separate issue titled `Scheduled image checks failed`, or updates the open issue with the new run link and failed job and step names. For example, a missing arm64 manifest makes the scan job and the arm64 upgrade job fail, so the workflow opens or updates this issue. The failure report skips synthetic `open`, `update` and `close` test runs.
 
 The `open`, `update` and `close` modes do not touch the real scan issue. They use a separate issue titled `Scheduled image scan test issue`. Each run fails if the test issue is not in the expected state:
 

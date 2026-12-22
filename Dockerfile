@@ -10,7 +10,7 @@
 
 # Stage 1: build the SvelteKit webmail client on the build host.
 # The webmail output is static JavaScript and does not depend on the target CPU.
-FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS webbuild
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS webbuild
 WORKDIR /app
 COPY webmail/package.json webmail/package-lock.json ./
 RUN npm ci
@@ -18,7 +18,7 @@ COPY webmail/ ./
 RUN npm run build
 
 # Stage 2: build security-fixed packages when the Alpine repository lags.
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS security-fixes
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS security-fixes
 ARG APORTS_COMMIT=7732e484bbaf1efe28b55b65c29297d56030c369
 COPY docker/build-alpine-security-fixes.sh /usr/local/bin/build-alpine-security-fixes.sh
 RUN set -eu; \
@@ -92,7 +92,7 @@ RUN set -eu; \
     fi
 
 # Stage 3: runtime on Alpine Linux
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk upgrade --no-cache \
  && apk add --no-cache \
       opensmtpd \

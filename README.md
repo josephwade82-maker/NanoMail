@@ -493,6 +493,7 @@ It waits for the container health endpoint, then runs the checks inside the `mai
 - Legacy sender list entries migrate to every mailbox, and each old map is saved as a backup.
 - Greylisting delays the first contact from a new external sender and accepts the retry after the timeout.
 - Mail sent through the internal relay gets a `DKIM-Signature` for `MAIL_DOMAIN` (selector `mail`, `rsa-sha256`), and the signature verifies against `dkim-value.txt`.
+- The smoke test saves sample mail, backs up the real mail data and DKIM keys with `backup-restore.sh`, wipes the mail and DKIM directories, restores the backup, and confirms the sample mail and DKIM key come back with matching checksums and service-user read access. It also waits for the health endpoint to recover.
 
 The test uses `MAIL_DOMAIN=example.com`, `MAIL_HOSTNAME=mail.example.com`, `MAIL_USERS=postmaster`, `MAIL_STORAGE_SIZE=256M` and `ACME_ENABLED=false`. It disables Cloudflare DNS automation so it never changes real DNS records. Override the domain, hostname, timeout (default `180` seconds) or mail filesystem size with `NANOMAIL_SMOKE_DOMAIN`, `NANOMAIL_SMOKE_HOSTNAME`, `NANOMAIL_SMOKE_TIMEOUT` or `NANOMAIL_SMOKE_STORAGE_SIZE`. Set `NANOMAIL_SMOKE_KEEP=1` to keep the Compose project, volumes and image for debugging. On failure, the script prints the last 100 container log lines and exits non-zero. When the run finishes, it removes the test stack and its volumes. It also removes the image when it built one. `./scripts/e2e-test.sh` is kept as an alias for the same script.
 

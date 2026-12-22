@@ -1,7 +1,8 @@
 #!/bin/sh
 # NanoMail smoke test.
 # Builds the image, starts the Compose stack as an isolated project, waits for
-# the health endpoint, then runs the mail-server checks inside the container.
+# the health endpoint, runs the mail-server checks inside the container, then
+# checks backup, wipe and restore of mail data and DKIM keys.
 # Set NANOMAIL_SMOKE_IMAGE to test an existing local image instead of building.
 # Usage: ./scripts/smoke-test.sh
 set -eu
@@ -115,6 +116,28 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+wait_for_health() {
+  health_stage=$1
+  health_deadline=$(( $(date +%s) + smoke_timeout ))
+  while :; do
+    health_state=$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)
+    if [ "$health_state" = "exited" ] || [ "$health_state" = "dead" ]; then
+      echo "error: container $container stopped before becoming healthy ($health_stage)" >&2
+      exit 1
+    fi
+    if [ "$health_state" = "running" ] \
+      && docker exec "$container" wget -q -O /dev/null http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
+      echo "== Health endpoint is ready ($health_stage)"
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$health_deadline" ]; then
+      echo "error: health endpoint did not become ready within ${smoke_timeout}s ($health_stage)" >&2
+      exit 1
+    fi
+    sleep 2
+  done
+}
+
 if [ "$remove_image" = "1" ]; then
   echo "== Building $image"
   docker build --tag "$image" "$REPO_ROOT"
@@ -124,29 +147,123 @@ fi
 
 echo "== Starting Compose project $project"
 compose up --detach
-
-deadline=$(( $(date +%s) + smoke_timeout ))
-while :; do
-  state=$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)
-  if [ "$state" = "exited" ] || [ "$state" = "dead" ]; then
-    echo "error: container $container stopped before becoming healthy" >&2
-    exit 1
-  fi
-  if [ "$state" = "running" ] \
-    && docker exec "$container" wget -q -O /dev/null http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
-    echo "== Health endpoint is ready"
-    break
-  fi
-  if [ "$(date +%s)" -ge "$deadline" ]; then
-    echo "error: health endpoint did not become ready within ${smoke_timeout}s" >&2
-    exit 1
-  fi
-  sleep 2
-done
+wait_for_health "after start"
 
 echo "== Running smoke checks inside $container"
 docker exec -i "$container" env NANOMAIL_TEST_IN_CONTAINER=1 \
   MAIL_DOMAIN="$smoke_domain" \
   sh -s < "$TEST_SCRIPT"
+
+smoke_backup_name="smoke-backup-$run_id"
+echo "== Running backup, wipe and restore check inside $container"
+docker exec -i "$container" env NANOMAIL_TEST_IN_CONTAINER=1 \
+  MAIL_DOMAIN="$smoke_domain" \
+  NANOMAIL_SMOKE_BACKUP_TOKEN="$run_id" \
+  sh -s <<'SH'
+set -eu
+umask 077
+
+backup_script=/usr/local/bin/backup-restore.sh
+backup_dir="/tmp/nanomail-smoke-backup-$$"
+backup_file="$backup_dir/backup.tar.gz"
+listing_file="$backup_dir/archive-list.txt"
+sample_dir=/var/mail/vmail/postmaster/new
+sample_name="smoke-backup-$NANOMAIL_SMOKE_BACKUP_TOKEN"
+sample_file="$sample_dir/$sample_name"
+dkim_dir=/var/lib/rspamd/dkim
+dkim_key="$dkim_dir/$MAIL_DOMAIN.mail.key"
+
+cleanup_smoke() {
+  rm -rf -- "$backup_dir"
+}
+trap cleanup_smoke EXIT INT TERM
+
+if [ ! -x "$backup_script" ]; then
+  echo "error: backup script not found: $backup_script" >&2
+  exit 1
+fi
+if [ ! -f "$dkim_key" ]; then
+  echo "error: DKIM key not found: $dkim_key" >&2
+  exit 1
+fi
+
+mkdir -p "$sample_dir"
+sample_token="NanoMail smoke backup restore $NANOMAIL_SMOKE_BACKUP_TOKEN"
+printf 'From: Smoke Test <sender@example.com>\r\nTo: Postmaster <postmaster@example.com>\r\nSubject: NanoMail smoke backup %s\r\nDate: Mon, 21 Dec 2026 12:00:00 +0000\r\nMessage-ID: <%s@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n' \
+  "$NANOMAIL_SMOKE_BACKUP_TOKEN" "$NANOMAIL_SMOKE_BACKUP_TOKEN" "$sample_token" > "$sample_file"
+chown vmail:vmail "$sample_file"
+chmod 600 "$sample_file"
+
+sample_checksum=$(sha256sum "$sample_file" | awk '{ print $1 }')
+dkim_checksum=$(sha256sum "$dkim_key" | awk '{ print $1 }')
+if [ -z "$sample_checksum" ] || [ -z "$dkim_checksum" ]; then
+  echo "error: could not checksum smoke data before backup" >&2
+  exit 1
+fi
+
+mkdir -p "$backup_dir"
+echo "Creating backup archive"
+NANOMAIL_BACKUP_MANAGE_SERVICES=1 "$backup_script" backup "$backup_file"
+if [ ! -s "$backup_file" ]; then
+  echo "error: backup archive is empty" >&2
+  exit 1
+fi
+"$backup_script" validate "$backup_file"
+
+tar -tzf "$backup_file" > "$listing_file"
+if ! grep -Fq "var/mail/vmail/postmaster/new/$sample_name" "$listing_file"; then
+  echo "error: backup archive does not contain the smoke sample mail" >&2
+  exit 1
+fi
+if ! grep -Fq "var/lib/rspamd/dkim/$MAIL_DOMAIN.mail.key" "$listing_file"; then
+  echo "error: backup archive does not contain the DKIM key" >&2
+  exit 1
+fi
+echo "Backup archive contains the sample mail and DKIM key"
+
+wipe_dir() {
+  wipe_target=$1
+  rm -rf -- "$wipe_target"/* "$wipe_target"/.[!.]* "$wipe_target"/..?*
+}
+wipe_dir /var/mail/vmail
+wipe_dir "$dkim_dir"
+if [ -e "$sample_file" ] || [ -e "$dkim_key" ]; then
+  echo "error: mail data or DKIM key remains after wipe" >&2
+  exit 1
+fi
+if [ -n "$(ls -A /var/mail/vmail)" ] || [ -n "$(ls -A "$dkim_dir")" ]; then
+  echo "error: mail or DKIM directory is not empty after wipe" >&2
+  exit 1
+fi
+echo "Mail data and DKIM keys wiped"
+
+echo "Restoring backup archive"
+NANOMAIL_BACKUP_MANAGE_SERVICES=1 "$backup_script" restore "$backup_file"
+
+if [ ! -f "$sample_file" ] || [ ! -f "$dkim_key" ]; then
+  echo "error: restored data is missing mail or DKIM key" >&2
+  exit 1
+fi
+restored_sample_checksum=$(sha256sum "$sample_file" | awk '{ print $1 }')
+restored_dkim_checksum=$(sha256sum "$dkim_key" | awk '{ print $1 }')
+if [ "$restored_sample_checksum" != "$sample_checksum" ]; then
+  echo "error: restored sample mail does not match the backup" >&2
+  exit 1
+fi
+if [ "$restored_dkim_checksum" != "$dkim_checksum" ]; then
+  echo "error: restored DKIM key does not match the backup" >&2
+  exit 1
+fi
+if ! grep -Fq "$sample_token" "$sample_file"; then
+  echo "error: restored sample mail has unexpected content" >&2
+  exit 1
+fi
+echo "Restored mail data and DKIM key match the backup"
+SH
+
+wait_for_health "after backup and restore"
+docker exec --user vmail "$container" test -r "/var/mail/vmail/postmaster/new/$smoke_backup_name"
+docker exec --user rspamd "$container" test -r "/var/lib/rspamd/dkim/$smoke_domain.mail.key"
+echo "== Backup, wipe and restore check passed"
 
 echo "== Smoke test passed"

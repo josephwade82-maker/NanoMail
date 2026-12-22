@@ -66,7 +66,7 @@ jobs:
         run: shellcheck scripts/*.sh docker/*.sh
 
   image-arm64:
-    name: Build linux/arm64 image natively
+    name: Build and smoke test linux/arm64 image natively
     # GitHub-hosted, ephemeral arm64 runner. Use the versioned label because
     # GitHub does not provide an ubuntu-latest-arm label.
     runs-on: ubuntu-24.04-arm
@@ -113,6 +113,28 @@ jobs:
           name: nanomail-image-arm64
           path: ${{ runner.temp }}/nanomail-arm64.tar
           retention-days: 1
+
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes skopeo
+
+      - name: Load linux/arm64 image for smoke test
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nanomail-arm64.tar"
+          skopeo copy --override-os linux --override-arch arm64 \
+            "oci-archive:$archive" docker-daemon:nanomail:ci-arm64
+          arm64_arch=$(docker image inspect --format '{{.Architecture}}' nanomail:ci-arm64)
+          if [ "$arm64_arch" != "arm64" ]; then
+            echo "::error::Loaded image architecture is $arm64_arch, expected arm64." >&2
+            exit 1
+          fi
+          echo "Loaded linux/arm64 image for the smoke test."
+
+      - name: Run smoke test on the arm64 image
+        env:
+          NANOMAIL_SMOKE_IMAGE: nanomail:ci-arm64
+          NANOMAIL_SMOKE_ARCH: arm64
+        run: ./scripts/smoke-test.sh
 
   image:
     name: Build, scan, smoke test and publish multi-architecture image
@@ -308,6 +330,7 @@ jobs:
       - name: Run smoke test on the amd64 image
         env:
           NANOMAIL_SMOKE_IMAGE: nanomail:ci-amd64
+          NANOMAIL_SMOKE_ARCH: amd64
         run: ./scripts/smoke-test.sh
 
       - name: Verify the tested images are unchanged

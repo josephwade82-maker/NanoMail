@@ -4,6 +4,8 @@
 # the health endpoint, runs the mail-server checks inside the container, then
 # checks backup, wipe and restore of mail data and DKIM keys.
 # Set NANOMAIL_SMOKE_IMAGE to test an existing local image instead of building.
+# Set NANOMAIL_SMOKE_ARCH to amd64 or arm64 to fail if the image has a different
+# architecture. It requires NANOMAIL_SMOKE_IMAGE.
 # Usage: ./scripts/smoke-test.sh
 set -eu
 
@@ -35,6 +37,18 @@ smoke_timeout=${NANOMAIL_SMOKE_TIMEOUT:-${NANOMAIL_E2E_TIMEOUT:-180}}
 smoke_storage_size=${NANOMAIL_SMOKE_STORAGE_SIZE:-${NANOMAIL_E2E_STORAGE_SIZE:-256M}}
 smoke_keep=${NANOMAIL_SMOKE_KEEP:-${NANOMAIL_E2E_KEEP:-0}}
 smoke_image=${NANOMAIL_SMOKE_IMAGE:-}
+smoke_arch=${NANOMAIL_SMOKE_ARCH:-}
+case "$smoke_arch" in
+  ''|amd64|arm64) ;;
+  *)
+    echo "error: NANOMAIL_SMOKE_ARCH must be amd64 or arm64" >&2
+    exit 2
+    ;;
+esac
+if [ -n "$smoke_arch" ] && [ -z "$smoke_image" ]; then
+  echo "error: NANOMAIL_SMOKE_ARCH requires NANOMAIL_SMOKE_IMAGE" >&2
+  exit 2
+fi
 run_id=$(date +%s)-$$
 project="nanomail-smoke-$run_id"
 container="nanomail-smoke-$run_id"
@@ -42,6 +56,14 @@ if [ -n "$smoke_image" ]; then
   if ! docker image inspect "$smoke_image" >/dev/null 2>&1; then
     echo "error: image $smoke_image is not available" >&2
     exit 2
+  fi
+  if [ -n "$smoke_arch" ]; then
+    actual_arch=$(docker image inspect --format '{{.Architecture}}' "$smoke_image")
+    if [ "$actual_arch" != "$smoke_arch" ]; then
+      echo "error: image $smoke_image architecture is $actual_arch, expected $smoke_arch" >&2
+      exit 2
+    fi
+    echo "== Image $smoke_image has architecture $actual_arch"
   fi
   image="$smoke_image"
   remove_image=0

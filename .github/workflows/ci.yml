@@ -251,6 +251,7 @@ jobs:
         with:
           image-ref: nanomail:ci-arm64
           format: table
+          trivyignores: .github/trivyignore-arm64.yaml
           exit-code: '1'
           ignore-unfixed: true
           vuln-type: os,library

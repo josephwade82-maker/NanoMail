@@ -370,6 +370,20 @@ jobs:
       - name: Set image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
+      - name: Read minimum package versions from Dockerfile
+        run: |
+          set -euo pipefail
+          requirements=$(grep -oE "'[a-z0-9][a-z0-9._+-]*>=[0-9][A-Za-z0-9._:+-]*'" Dockerfile | tr -d "'" | awk 'NF && !seen[$0]++' || true)
+          if [ -z "$requirements" ]; then
+            echo "::error::Could not read the minimum package versions from the Dockerfile." >&2
+            exit 1
+          fi
+          {
+            echo 'NANOMAIL_PACKAGE_REQUIREMENTS<<__NANOMAIL_PACKAGE_REQUIREMENTS__'
+            printf '%s\n' "$requirements"
+            echo '__NANOMAIL_PACKAGE_REQUIREMENTS__'
+          } >> "$GITHUB_ENV"
+
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
@@ -424,10 +438,12 @@ jobs:
               upstream_ready=false
             fi
           }
-          check_upstream busybox 1.37.0-r24
-          check_upstream busybox-binsh 1.37.0-r24
-          check_upstream ssl_client 1.37.0-r24
-          check_upstream sqlite-libs 3.49.2-r2
+          while IFS= read -r requirement; do
+            [ -n "$requirement" ] || continue
+            pkg=${requirement%%>=*}
+            want=${requirement#*>=}
+            check_upstream "$pkg" "$want"
+          done <<< "$NANOMAIL_PACKAGE_REQUIREMENTS"
           if [ "$upstream_ready" != "true" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "Alpine aarch64 repository does not have all fixed packages yet."
@@ -444,15 +460,13 @@ jobs:
             actual_arch=$(docker image inspect --format '{{.Architecture}}' nanomail:published-arm64)
             if [ "$actual_arch" = "arm64" ]; then
               rc=0
-              docker run --rm --platform linux/arm64 --entrypoint sh nanomail:published-arm64 -c '
+              docker run --rm --platform linux/arm64 \
+                -e NANOMAIL_PACKAGE_REQUIREMENTS \
+                --entrypoint sh nanomail:published-arm64 -c '
                 set -eu
-                if apk info -e "busybox>=1.37.0-r24" >/dev/null 2>&1 &&
-                   apk info -e "busybox-binsh>=1.37.0-r24" >/dev/null 2>&1 &&
-                   apk info -e "ssl_client>=1.37.0-r24" >/dev/null 2>&1 &&
-                   apk info -e "sqlite-libs>=3.49.2-r2" >/dev/null 2>&1; then
-                  exit 0
-                fi
-                exit 10
+                for requirement in $NANOMAIL_PACKAGE_REQUIREMENTS; do
+                  apk info -e "$requirement" >/dev/null 2>&1 || exit 10
+                done
               ' || rc=$?
               if [ "$rc" -eq 0 ]; then
                 published_ready=true
@@ -484,10 +498,17 @@ jobs:
           title="Remove Alpine arm64 package-building workaround"
           issue_number=$(gh issue list --state open --limit 100 --search "\"$title\" in:title" --json number,title \
             | jq -r --arg title "$title" 'first(.[] | select(.title == $title) | .number) // empty')
+          requirements_text=""
+          while IFS= read -r requirement; do
+            [ -n "$requirement" ] || continue
+            pkg=${requirement%%>=*}
+            version=${requirement#*>=}
+            requirements_text="${requirements_text:+$requirements_text, }\`$pkg\` (\`$version\`)"
+          done <<< "$NANOMAIL_PACKAGE_REQUIREMENTS"
           {
             echo "## Remove the Alpine arm64 package-building workaround"
             echo
-            echo "Alpine's aarch64 repository now has all four fixed packages: \`busybox\` (\`1.37.0-r24\`), \`busybox-binsh\`, \`ssl_client\` and \`sqlite-libs\` (\`3.49.2-r2\`)."
+            echo "Alpine's aarch64 repository now has all fixed packages: $requirements_text."
             echo
             echo "The temporary workaround is no longer needed. Remove it:"
             echo

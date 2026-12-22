@@ -143,6 +143,33 @@ test('CI builds arm64 natively and scans it with the strict Trivy gate', async (
   }
 });
 
+test('CI runs the full smoke test on the amd64 and arm64 images', async () => {
+  const workflow = await fs.readFile(CI_WORKFLOW, 'utf8');
+  const imageJob = getJob(workflow, 'image');
+  const arm64Job = getJob(workflow, 'image-arm64');
+
+  const loadStep = getStep(arm64Job, 'Load linux/arm64 image for smoke test');
+  assert.match(loadStep, /skopeo copy --override-os linux --override-arch arm64/);
+  assert.match(loadStep, /docker-daemon:nanomail:ci-arm64/);
+  assert.match(loadStep, /\[ "\$arm64_arch" != "arm64" \]/);
+
+  for (const [job, name, imageRef, arch] of [
+    [imageJob, 'Run smoke test on the amd64 image', 'nanomail:ci-amd64', 'amd64'],
+    [arm64Job, 'Run smoke test on the arm64 image', 'nanomail:ci-arm64', 'arm64']
+  ]) {
+    const step = getStep(job, name);
+    assert.match(step, new RegExp(`^          NANOMAIL_SMOKE_IMAGE: ${imageRef}$`, 'm'));
+    assert.match(step, new RegExp(`^          NANOMAIL_SMOKE_ARCH: ${arch}$`, 'm'));
+    assert.match(step, /^        run: \.\/scripts\/smoke-test\.sh$/m);
+  }
+
+  const arm64Smoke = arm64Job.indexOf('      - name: Run smoke test on the arm64 image');
+  const upload = arm64Job.indexOf('      - name: Upload linux/arm64 image archive');
+  const build = arm64Job.indexOf('      - name: Build linux/arm64 Docker image archive');
+  assert.ok(build >= 0 && build < upload && upload < arm64Smoke, 'the arm64 smoke test must run after the archive is built');
+  assert.match(imageJob, /^      - image-arm64$/m, 'the publish job must wait for the arm64 smoke test');
+});
+
 test('CI has an arm64 Trivy gate test that must fail on a fixable finding', async () => {
   const workflow = await fs.readFile(CI_WORKFLOW, 'utf8');
   const imageJob = getJob(workflow, 'image');

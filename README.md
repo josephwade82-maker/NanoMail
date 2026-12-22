@@ -482,7 +482,7 @@ Run the smoke test on a host with Docker Engine and the Docker Compose v2 plugin
 ./scripts/smoke-test.sh
 ```
 
-By default, the script builds the image from the current checkout and starts the Compose stack as an isolated project. Set `NANOMAIL_SMOKE_IMAGE` to a local image name to test an existing image without building another one. The script uses a unique container, network and volumes. It does not read `.env` or touch a running Compose stack, and it binds the stack's ports to random loopback ports so fixed host ports are not needed. The host must support loop devices (`modprobe loop` if needed), like the normal Compose stack.
+By default, the script builds the image from the current checkout and starts the Compose stack as an isolated project. Set `NANOMAIL_SMOKE_IMAGE` to a local image name to test an existing image without building another one. Set `NANOMAIL_SMOKE_ARCH` to `amd64` or `arm64` together with `NANOMAIL_SMOKE_IMAGE` to fail if the image has a different architecture. CI runs the full smoke test on both prebuilt images: `nanomail:ci-amd64` on an amd64 runner and `nanomail:ci-arm64` on a native arm64 runner. The script uses a unique container, network and volumes. It does not read `.env` or touch a running Compose stack, and it binds the stack's ports to random loopback ports so fixed host ports are not needed. The host must support loop devices (`modprobe loop` if needed), like the normal Compose stack.
 
 It waits for the container health endpoint, then runs the checks inside the `mailserver` container:
 
@@ -546,7 +546,7 @@ Run the commands in that order. Wait for each run to finish before you start the
 
 ### Publish digest test
 
-CI builds `linux/amd64` on an amd64 GitHub-hosted runner and `linux/arm64` on a native `ubuntu-24.04-arm` GitHub-hosted runner. It merges the tested platform images into one multi-architecture archive before the publish steps.
+CI builds `linux/amd64` on an amd64 GitHub-hosted runner and `linux/arm64` on a native `ubuntu-24.04-arm` GitHub-hosted runner. It runs the full smoke test on both platform images, then merges the tested platform images into one multi-architecture archive before the publish steps.
 
 Every publish run first tests the publish logic against a temporary local registry. The job starts a temporary registry on `localhost:5000` and pushes two temporary tags with `scripts/publish-image.sh`. The script checks that the buildx platform digests match the published platform digests and that both tags have the same registry digest. Only after this check passes does the job log in to GitHub Container Registry and push the real tags. The temporary registry and tags exist only during the job.
 

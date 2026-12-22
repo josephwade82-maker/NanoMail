@@ -16,11 +16,19 @@ COMPOSE_FILE="$REPO_ROOT/docker-compose.yml"
 
 previous_image=${NANOMAIL_PREVIOUS_IMAGE:-}
 new_image=${NANOMAIL_NEW_IMAGE:-}
+upgrade_arch=${NANOMAIL_UPGRADE_ARCH:-}
 
 if [ -z "$previous_image" ] || [ -z "$new_image" ]; then
   echo "error: set NANOMAIL_PREVIOUS_IMAGE and NANOMAIL_NEW_IMAGE to local image names" >&2
   exit 2
 fi
+case "$upgrade_arch" in
+  ''|amd64|arm64) ;;
+  *)
+    echo "error: NANOMAIL_UPGRADE_ARCH must be amd64 or arm64" >&2
+    exit 2
+    ;;
+esac
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is required for the upgrade test" >&2
@@ -44,6 +52,15 @@ for image in "$previous_image" "$new_image"; do
     exit 2
   fi
 done
+if [ -n "$upgrade_arch" ]; then
+  for image in "$previous_image" "$new_image"; do
+    actual_arch=$(docker image inspect --format '{{.Architecture}}' "$image")
+    if [ "$actual_arch" != "$upgrade_arch" ]; then
+      echo "error: image $image architecture is $actual_arch, expected $upgrade_arch" >&2
+      exit 2
+    fi
+  done
+fi
 
 upgrade_domain=${NANOMAIL_UPGRADE_DOMAIN:-example.com}
 upgrade_hostname=${NANOMAIL_UPGRADE_HOSTNAME:-mail.$upgrade_domain}

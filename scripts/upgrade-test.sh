@@ -10,6 +10,12 @@
 set -eu
 umask 077
 
+# TEST BRANCH ONLY: force an arm64 failure to verify the failure issue.
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${NANOMAIL_UPGRADE_ARCH:-}" = "arm64" ]; then
+  echo "error: intentional arm64 upgrade failure to verify the scheduled failure issue" >&2
+  exit 1
+fi
+
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 COMPOSE_FILE="$REPO_ROOT/docker-compose.yml"

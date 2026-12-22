@@ -681,7 +681,7 @@ jobs:
             echo
             echo "Open the workflow run and check the failed job logs."
             echo
-            echo "_This issue is maintained by the Scheduled image checks workflow. The workflow updates this issue when a later run fails._"
+            echo "_This issue is maintained by the Scheduled image checks workflow. The workflow updates this issue when a later run fails and closes it when a later run succeeds._"
           } > failure-issue-body.md
           issue_number=$(gh issue list --state open --limit 100 --search "\"$title\" in:title" --json number,title \
             | jq -r --arg title "$title" 'first(.[] | select(.title == $title) | .number) // empty')
@@ -692,4 +692,34 @@ jobs:
             echo "Updated existing failure issue #$issue_number."
           else
             gh issue create --title "$title" --body-file failure-issue-body.md
+          fi
+
+  close-resolved-failure:
+    name: Close resolved failure issue
+    needs:
+      - build
+      - scan
+      - alpine_watch
+      - upgrade
+    if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.test_scenario == 'none') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Close failure issue with workflow link
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          title="Scheduled image checks failed"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          issue_number=$(gh issue list --state open --limit 100 --search "\"$title\" in:title" --json number,title \
+            | jq -r --arg title "$title" 'first(.[] | select(.title == $title) | .number) // empty')
+          if [ -n "$issue_number" ]; then
+            gh issue close "$issue_number" --comment "The Scheduled image checks workflow succeeded at $(date -u '+%Y-%m-%d %H:%M UTC'). Workflow run: $run_url"
+            echo "Closed resolved failure issue #$issue_number."
+          else
+            echo "No open failure issue to close."
           fi

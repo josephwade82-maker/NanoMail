@@ -7,6 +7,8 @@ Self-hosted mail server on Alpine Linux.
 - **5 GB** dedicated ext4 filesystem for mail storage (`mail.img`, mounted at `/var/mail`).
 - **SvelteKit** webmail client with a login page that uses **Forgejo OAuth2**.
 
+The runtime image stays on Alpine 3.22. Alpine's `nodejs` package for 3.22 is Node 22, so the runtime copies the Node.js 24 binary from the official `node:24-alpine3.22` image. The build stage uses `node:24-alpine` to build the webmail, and the CI runtime check requires Node.js 24.0.0 or newer.
+
 ## Layout
 
 ```

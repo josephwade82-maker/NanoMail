@@ -1,0 +1,38 @@
+name: Sync lockfile Node requirement
+
+on:
+  push:
+    paths:
+      - .github/workflows/lockfile-node24.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set the root engines.node in the lockfile to >=24
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = 'webmail/package-lock.json'
+          s = open(p).read()
+          old = '"node": ">=22.17"'
+          assert old in s, 'expected engines.node ">=22.17" in the lockfile'
+          s = s.replace(old, '"node": ">=24"', 1)
+          open(p, 'w').write(s)
+          PY
+          if git diff --quiet webmail/package-lock.json; then
+            echo "Lockfile already has Node.js 24."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add webmail/package-lock.json
+          git commit -m 'chore(webmail): sync Node.js 24 requirement in lockfile'
+          git push

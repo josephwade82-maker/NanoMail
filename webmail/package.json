@@ -7,7 +7,7 @@
     "#lib/*": "./src/lib/*"
   },
   "engines": {
-    "node": ">=22.17"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "vite dev",

@@ -1,11 +1,16 @@
 # NanoMail - Alpine Linux mail server + Svelte webmail + RSPAMD
 # Base image digests are updated by Dependabot.
 #
-# Alpine 3.24 already publishes busybox 1.37.0-r24 and sqlite-libs 3.49.2-r2
-# for all supported architectures, so the security-fixes stage builds nothing
-# on a current repository. It stays as a safety net: it builds the pinned
-# packages from the Alpine aports commit when the repository does not have
-# them for the target architecture.
+# The runtime image stays on Alpine 3.22. Alpine's nodejs package for 3.22 is
+# Node 22, so the runtime copies the Node 24 binary from the official
+# node:24-alpine3.22 image. The binary needs the libstdc++ package at runtime.
+#
+# Alpine 3.22 publishes some fixes on x86_64 before aarch64. The
+# security-fixes stage builds the fixed packages from this pinned Alpine
+# aports commit when the repository does not have them for the target
+# architecture. Remove that stage and the runtime install step once Alpine
+# publishes busybox 1.37.0-r24 and sqlite-libs 3.49.2-r2 for all supported
+# architectures.
 
 # Stage 1: build the SvelteKit webmail client on the build host.
 # The webmail output is static JavaScript and does not depend on the target CPU.
@@ -16,8 +21,11 @@ RUN npm ci
 COPY webmail/ ./
 RUN npm run build
 
-# Stage 2: build security-fixed packages when the Alpine repository lags.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS security-fixes
+# Stage 2: Node.js 24 binary for the Alpine 3.22 runtime.
+FROM node:24-alpine3.22@sha256:191c9f0080fcbbc6547a85dc0ff7988072214a355aabdc1d2ec55a7dae5eea8a AS nodejs
+
+# Stage 3: build security-fixed packages when the Alpine repository lags.
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS security-fixes
 ARG APORTS_COMMIT=7732e484bbaf1efe28b55b65c29297d56030c369
 COPY docker/build-alpine-security-fixes.sh /usr/local/bin/build-alpine-security-fixes.sh
 RUN set -eu; \
@@ -90,8 +98,8 @@ RUN set -eu; \
       echo "The Alpine repository already has the fixed packages."; \
     fi
 
-# Stage 3: runtime on Alpine Linux
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+# Stage 4: runtime on Alpine Linux
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 RUN apk upgrade --no-cache \
  && apk add --no-cache \
       opensmtpd \
@@ -100,7 +108,7 @@ RUN apk upgrade --no-cache \
       acme.sh \
       curl \
       socat \
-      nodejs \
+      libstdc++ \
       supervisor \
       setpriv \
       e2fsprogs \
@@ -114,6 +122,9 @@ RUN apk upgrade --no-cache \
  && chown -R redis:redis /var/lib/redis \
  && chmod 750 /run/rspamd /var/lib/redis \
  && chmod 700 /var/lib/acme
+
+# Node.js 24 from the official image replaces Alpine's Node 22 nodejs package.
+COPY --from=nodejs /usr/local/bin/node /usr/bin/node
 
 # Install the fixed packages when the security-fixes stage built them, and
 # verify that the runtime image has the minimum fixed versions. Never install a

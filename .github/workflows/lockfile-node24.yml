@@ -35,4 +35,4 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add webmail/package-lock.json
           git commit -m 'chore(webmail): sync Node.js 24 requirement in lockfile'
-          git push
+          git push origin HEAD:main

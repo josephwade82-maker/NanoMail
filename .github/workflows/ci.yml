@@ -228,8 +228,8 @@ jobs:
       - name: Check runtime Node.js version
         run: |
           set -euo pipefail
-          # Matches engines.node ">=22.17" in webmail/package.json.
-          minimum="22.17.0"
+          # Matches engines.node ">=24" in webmail/package.json.
+          minimum="24.0.0"
           for arch in amd64 arm64; do
             actual=$(docker run --rm --platform "linux/$arch" --entrypoint node "nanomail:ci-$arch" --version)
             actual="${actual#v}"
